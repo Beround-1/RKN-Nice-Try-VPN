@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -13,9 +13,12 @@ use tokio::net::TcpListener;
 use crate::{
     bandwidth::BandwidthTracker,
     config::{AppConfig, AppConfigPatch, core_dir},
+    models::UpdateBannerInfo,
     singbox::build_singbox_config,
     themes,
-    vpn_engine::VpnEngine,
+    vpn_engine::{
+        ManualServerReq, ServerUpdatePatch, VpnEngine, apply_windows_autostart,
+    },
 };
 
 #[derive(Clone)]
@@ -23,12 +26,14 @@ struct ServerState {
     config: Arc<RwLock<AppConfig>>,
     engine: VpnEngine,
     bandwidth: Arc<BandwidthTracker>,
+    update_info: Arc<RwLock<Option<UpdateBannerInfo>>>,
 }
 
 pub async fn start_server(
     config: Arc<RwLock<AppConfig>>,
     engine: VpnEngine,
     bandwidth: Arc<BandwidthTracker>,
+    update_info: Arc<RwLock<Option<UpdateBannerInfo>>>,
 ) -> anyhow::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -36,6 +41,7 @@ pub async fn start_server(
         config,
         engine,
         bandwidth,
+        update_info,
     };
 
     let app = Router::new()
@@ -45,6 +51,7 @@ pub async fn start_server(
         .route("/themes.js", get(serve_themes_js))
         .route("/app.js", get(serve_app_js))
         .route("/jsqr.min.js", get(serve_jsqr))
+        .route("/qrcode.min.js", get(serve_qrcode))
         .route("/theme-art/{name}", get(serve_theme_art))
         .route("/api/state", get(get_state))
         .route("/api/settings", post(update_settings))
@@ -52,10 +59,17 @@ pub async fn start_server(
         .route("/api/vpn/disconnect", post(vpn_disconnect))
         .route("/api/vpn/fastest", post(vpn_fastest))
         .route("/api/vpn/ping-all", post(vpn_ping_all))
+        .route("/api/vpn/auto-failover", post(set_auto_failover))
+        .route("/api/vpn/rules/update", post(update_rules))
+        .route("/api/vpn/diagnostics", post(run_diagnostics))
         .route("/api/vpn/import-uri", post(vpn_import_uri))
         .route("/api/vpn/import-clipboard", post(vpn_import_clipboard))
         .route("/api/vpn/import-file", post(vpn_import_file))
+        .route("/api/vpn/servers/manual", post(create_manual_server))
+        .route("/api/vpn/servers/{id}", put(update_server))
         .route("/api/vpn/servers/{id}/select", post(select_server))
+        .route("/api/vpn/servers/{id}/favorite", post(toggle_favorite))
+        .route("/api/vpn/servers/{id}/uri", get(get_server_uri))
         .route("/api/vpn/servers/{id}", delete(delete_server))
         .route("/api/vpn/servers/{id}/export-config", get(export_server_config))
         .route("/api/vpn/subscriptions", post(add_subscription))
@@ -67,6 +81,7 @@ pub async fn start_server(
         .route("/api/bandwidth/reset", post(reset_bandwidth))
         .route("/api/actions/copy-text", post(copy_text))
         .route("/api/actions/open-core-dir", post(open_core_dir))
+        .route("/api/actions/open-url", post(open_external_url))
         .with_state(state);
 
     tokio::spawn(async move {
@@ -168,6 +183,16 @@ async fn serve_jsqr() -> impl IntoResponse {
     )
 }
 
+async fn serve_qrcode() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        )],
+        include_str!("../ui/qrcode.min.js"),
+    )
+}
+
 async fn serve_theme_art(Path(name): Path<String>) -> Response {
     let stem = name.strip_suffix(".webp").unwrap_or(&name);
     if let Some(theme) = themes::theme(stem)
@@ -183,21 +208,48 @@ async fn serve_theme_art(Path(name): Path<String>) -> Response {
 }
 
 async fn get_state(State(state): State<ServerState>) -> Json<crate::models::StateSnapshot> {
-    Json(state.engine.snapshot(None))
+    let upd = state
+        .update_info
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    Json(state.engine.snapshot(upd))
 }
 
 async fn update_settings(
     State(state): State<ServerState>,
     Json(patch): Json<AppConfigPatch>,
 ) -> (StatusCode, Json<ActionResp>) {
-    let visuals_changed = {
+    let autostart_touched =
+        patch.autostart_windows.is_some() || patch.autostart_elevated.is_some();
+    let auto_failover_val = patch.auto_failover;
+
+    let (visuals_changed, autostart_en, autostart_elev) = {
         let mut guard = state.config.write().unwrap_or_else(|e| e.into_inner());
         let changed = guard.apply_patch(patch);
+        if autostart_touched
+            && let Err(err) =
+                apply_windows_autostart(guard.autostart_windows, guard.autostart_elevated)
+        {
+            guard.autostart_elevated = false;
+            if guard.autostart_windows {
+                let _ = apply_windows_autostart(true, false);
+            }
+            let _ = guard.save();
+            state.engine.push_toast(&err, true);
+            return ActionResp::err(StatusCode::BAD_REQUEST, err);
+        }
         if let Err(err) = guard.save() {
             return ActionResp::err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
         }
-        changed
+        (changed, guard.autostart_windows, guard.autostart_elevated)
     };
+    let _ = (autostart_en, autostart_elev);
+
+    if let Some(enabled) = auto_failover_val {
+        state.engine.set_auto_failover(enabled).await;
+    }
+
     (
         StatusCode::OK,
         Json(ActionResp {
@@ -243,6 +295,32 @@ async fn vpn_ping_all(State(state): State<ServerState>) -> (StatusCode, Json<Act
         eng.ping_all_servers().await;
     });
     ActionResp::ok_msg("Ping started")
+}
+
+#[derive(Deserialize)]
+struct AutoFailoverReq {
+    enabled: bool,
+}
+
+async fn set_auto_failover(
+    State(state): State<ServerState>,
+    Json(req): Json<AutoFailoverReq>,
+) -> (StatusCode, Json<ActionResp>) {
+    state.engine.set_auto_failover(req.enabled).await;
+    ActionResp::ok_msg("Updated")
+}
+
+async fn update_rules(State(state): State<ServerState>) -> (StatusCode, Json<ActionResp>) {
+    match state.engine.update_rule_sets().await {
+        Ok(()) => ActionResp::ok_msg("Rule-sets updated"),
+        Err(err) => ActionResp::err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+async fn run_diagnostics(
+    State(state): State<ServerState>,
+) -> Json<crate::models::DiagnosticsResult> {
+    Json(state.engine.run_diagnostics().await)
 }
 
 #[derive(Deserialize)]
@@ -361,6 +439,75 @@ async fn vpn_import_file(State(state): State<ServerState>) -> (StatusCode, Json<
     )
 }
 
+async fn create_manual_server(
+    State(state): State<ServerState>,
+    Json(req): Json<ManualServerReq>,
+) -> (StatusCode, Json<ActionResp>) {
+    match state.engine.create_manual_server(req) {
+        Ok(srv) => {
+            state
+                .engine
+                .push_toast(format!("Сервер «{}» добавлен", srv.name), false);
+            ActionResp::ok_msg("Created")
+        }
+        Err(err) => ActionResp::err(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn update_server(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+    Json(patch): Json<ServerUpdatePatch>,
+) -> (StatusCode, Json<ActionResp>) {
+    match state.engine.update_server(&id, patch) {
+        Ok(srv) => {
+            state
+                .engine
+                .push_toast(format!("Сервер «{}» обновлён", srv.name), false);
+            ActionResp::ok_msg("Updated")
+        }
+        Err(err) => ActionResp::err(StatusCode::NOT_FOUND, err),
+    }
+}
+
+#[derive(Serialize)]
+struct FavoriteResp {
+    ok: bool,
+    favorite: bool,
+}
+
+async fn toggle_favorite(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<FavoriteResp>) {
+    match state.engine.toggle_favorite(&id) {
+        Ok(fav) => (StatusCode::OK, Json(FavoriteResp { ok: true, favorite: fav })),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(FavoriteResp {
+                ok: false,
+                favorite: false,
+            }),
+        ),
+    }
+}
+
+#[derive(Serialize)]
+struct ServerUriResp {
+    ok: bool,
+    uri: Option<String>,
+}
+
+async fn get_server_uri(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<ServerUriResp>) {
+    match state.engine.get_server_uri(&id) {
+        Some(uri) => (StatusCode::OK, Json(ServerUriResp { ok: true, uri: Some(uri) })),
+        None => (StatusCode::NOT_FOUND, Json(ServerUriResp { ok: false, uri: None })),
+    }
+}
+
 async fn select_server(
     State(state): State<ServerState>,
     Path(id): Path<String>,
@@ -382,11 +529,11 @@ async fn export_server_config(
     Path(id): Path<String>,
 ) -> Response {
     let snap = state.engine.snapshot(None);
-    let Some(srv) = snap.servers.into_iter().find(|s| s.id == id) else {
+    let Some(srv) = snap.servers.iter().find(|s| s.id == id).cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let json_cfg = build_singbox_config(&srv, &cfg);
+    let (json_cfg, _) = build_singbox_config(&snap.servers, &srv, &cfg);
     Json(json_cfg).into_response()
 }
 
@@ -548,6 +695,26 @@ async fn open_core_dir() -> (StatusCode, Json<ActionResp>) {
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("explorer.exe")
             .arg(&dir)
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    ActionResp::ok_msg("Opened")
+}
+
+#[derive(Deserialize)]
+struct OpenUrlReq {
+    url: String,
+}
+
+async fn open_external_url(Json(req): Json<OpenUrlReq>) -> (StatusCode, Json<ActionResp>) {
+    if !req.url.starts_with("https://") && !req.url.starts_with("http://") {
+        return ActionResp::err(StatusCode::BAD_REQUEST, "Invalid URL");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &req.url])
             .creation_flags(0x0800_0000)
             .spawn();
     }

@@ -41,6 +41,10 @@ pub struct AppConfig {
     pub custom_bypass_apps: Vec<String>,
     pub custom_proxy_apps: Vec<String>,
     pub selected_server_id: Option<String>,
+    pub auto_failover: bool,
+    pub autostart_windows: bool,
+    pub autostart_elevated: bool,
+    pub sort_mode: String,
 }
 
 impl Default for AppConfig {
@@ -77,6 +81,10 @@ impl Default for AppConfig {
             custom_bypass_apps: Vec::new(),
             custom_proxy_apps: Vec::new(),
             selected_server_id: None,
+            auto_failover: true,
+            autostart_windows: false,
+            autostart_elevated: false,
+            sort_mode: "default".to_string(),
         }
     }
 }
@@ -180,6 +188,12 @@ impl AppConfig {
         if self.dns_local.trim().is_empty() {
             self.dns_local = "77.88.8.8".to_string();
         }
+        if !matches!(
+            self.sort_mode.as_str(),
+            "default" | "ping" | "name" | "protocol"
+        ) {
+            self.sort_mode = "default".to_string();
+        }
     }
 }
 
@@ -216,6 +230,10 @@ pub struct AppConfigPatch {
     pub custom_bypass_apps: Option<Vec<String>>,
     pub custom_proxy_apps: Option<Vec<String>>,
     pub selected_server_id: Option<Option<String>>,
+    pub auto_failover: Option<bool>,
+    pub autostart_windows: Option<bool>,
+    pub autostart_elevated: Option<bool>,
+    pub sort_mode: Option<String>,
 }
 
 impl AppConfig {
@@ -318,6 +336,18 @@ impl AppConfig {
         if let Some(v) = patch.selected_server_id {
             self.selected_server_id = v;
         }
+        if let Some(v) = patch.auto_failover {
+            self.auto_failover = v;
+        }
+        if let Some(v) = patch.autostart_windows {
+            self.autostart_windows = v;
+        }
+        if let Some(v) = patch.autostart_elevated {
+            self.autostart_elevated = v;
+        }
+        if let Some(v) = patch.sort_mode {
+            self.sort_mode = v;
+        }
         self.sanitize();
         window_visuals_changed
     }
@@ -350,6 +380,22 @@ pub fn config_file_path() -> PathBuf {
 
 pub fn core_dir() -> PathBuf {
     app_data_dir().join("core")
+}
+
+pub fn rules_dir() -> PathBuf {
+    app_data_dir().join("rules")
+}
+
+pub fn srs_geosite_ru_path() -> PathBuf {
+    rules_dir().join("geosite-category-ru.srs")
+}
+
+pub fn srs_geoip_ru_path() -> PathBuf {
+    rules_dir().join("geoip-ru.srs")
+}
+
+pub fn srs_geosite_ads_path() -> PathBuf {
+    rules_dir().join("geosite-category-ads-all.srs")
 }
 
 pub fn singbox_exe_path() -> PathBuf {

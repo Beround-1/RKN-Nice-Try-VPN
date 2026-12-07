@@ -52,6 +52,7 @@
       </div>
 
       <div class="titlebar-right">
+        <button id="btnUpdateBanner" class="update-pill hidden" title="Доступно обновление на GitHub"></button>
         <button id="btnElevateAdmin" class="admin-pill hidden" title="Перезапустить от имени Администратора для TUN">
           <span data-i18n="elevate_btn">Админ (TUN)</span>
         </button>
@@ -188,6 +189,13 @@
                       <button id="btnHeroConnect" class="primary-btn" data-i18n="connect_btn">Подключить</button>
                       <button id="btnHeroFastest" class="ghost-btn" data-i18n="fastest_btn">Самый быстрый</button>
                     </div>
+                    <div class="hero-actions-row" style="margin-top:8px">
+                      <button id="btnDiagnostics" class="ghost-btn small">⚡ Тест скорости и утечек</button>
+                      <label class="side-toggle" style="padding:0 4px">
+                        <input id="chkAutoFailoverHero" type="checkbox" />
+                        <span>Авто-Failover</span>
+                      </label>
+                    </div>
                   </div>
                 </div>
 
@@ -215,6 +223,8 @@
                 </div>
               </div>
 
+              <div id="diagnosticsStrip" class="diag-strip hidden"></div>
+
               <div class="quick-servers-block">
                 <div class="block-header">
                   <h3 data-i18n="quick_nodes_title">Быстрый выбор сервера</h3>
@@ -232,6 +242,13 @@
               <div class="pane-toolbar">
                 <div id="serverGroupChips" class="chip-row"></div>
                 <div class="pane-actions">
+                  <select id="serverSortSelect" class="deck-select" title="Сортировка серверов">
+                    <option value="default">Сортировка: По умолчанию</option>
+                    <option value="ping">Сначала быстрые (пинг)</option>
+                    <option value="name">По имени (А–Я)</option>
+                    <option value="protocol">По протоколу</option>
+                  </select>
+                  <button id="btnAddManualServer" class="ghost-btn">+ Создать</button>
                   <button id="btnPingAll" class="ghost-btn" data-i18n="ping_all_btn">Пинг всех</button>
                   <button id="btnConnectFastest" class="primary-btn" data-i18n="fastest_btn">Самый быстрый</button>
                 </div>
@@ -298,6 +315,21 @@
                       </div>
                       <input id="chkKillSwitch" type="checkbox" />
                     </label>
+                    <label class="switch-row">
+                      <div>
+                        <strong>Авто-Failover (резервный узел)</strong>
+                        <span>Мгновенное переключение на живой сервер через urltest при сбое</span>
+                      </div>
+                      <input id="chkAutoFailoverRouting" type="checkbox" />
+                    </label>
+                  </div>
+
+                  <div class="srs-box">
+                    <div>
+                      <strong>Официальные базы маршрутизации (.srs)</strong>
+                      <div id="rulesStatusText" class="server-sub">Проверка баз geosite-ru / geoip-ru / ads...</div>
+                    </div>
+                    <button id="btnUpdateRules" class="ghost-btn small">Обновить базы .srs</button>
                   </div>
                 </div>
 
@@ -506,6 +538,14 @@
             <span>Разрешить подключения из LAN</span>
             <input id="setAllowLan" type="checkbox" />
           </label>
+          <label class="field-item">
+            <span>Автозапуск с Windows</span>
+            <input id="setAutostartWindows" type="checkbox" />
+          </label>
+          <label class="field-item">
+            <span>Автозапуск от имени Администратора (TUN без UAC)</span>
+            <input id="setAutostartElevated" type="checkbox" />
+          </label>
         </div>
         <div class="modal-footer">
           <button id="btnOpenCoreDir" class="ghost-btn">Папка ядра sing-box</button>
@@ -545,12 +585,101 @@
       </div>
     </div>
 
+    <!-- Server Editor / Manual Create Modal -->
+    <div id="serverEditModal" class="modal-backdrop hidden">
+      <div class="modal-card wide">
+        <div class="modal-header">
+          <h3 id="serverEditTitle">Редактор сервера</h3>
+          <button class="modal-close" data-close="serverEditModal">✕</button>
+        </div>
+        <div class="modal-body settings-grid">
+          <label class="field-item">
+            <span>Название узла</span>
+            <input id="editSrvName" type="text" class="text-input" placeholder="🇳🇱 Amsterdam Reality" />
+          </label>
+          <label class="field-item">
+            <span>Группа</span>
+            <input id="editSrvGroup" type="text" class="text-input" placeholder="Manual" />
+          </label>
+          <label class="field-item" id="editSrvProtoWrap">
+            <span>Протокол</span>
+            <select id="editSrvProto" class="field-select">
+              <option value="vless">VLESS (TLS / Reality)</option>
+              <option value="trojan">Trojan</option>
+              <option value="hysteria2">Hysteria2</option>
+              <option value="tuic">TUIC</option>
+              <option value="shadowsocks">Shadowsocks</option>
+              <option value="wireguard">WireGuard</option>
+              <option value="vmess">VMess</option>
+            </select>
+          </label>
+          <label class="field-item">
+            <span>Хост / IP</span>
+            <input id="editSrvHost" type="text" class="text-input" placeholder="example.com" />
+          </label>
+          <label class="field-item">
+            <span>Порт</span>
+            <input id="editSrvPort" type="number" class="text-input" min="1" max="65535" value="443" />
+          </label>
+          <label class="field-item">
+            <span>UUID / Пароль / PrivateKey</span>
+            <input id="editSrvCred" type="text" class="text-input" />
+          </label>
+          <label class="field-item">
+            <span>SNI (Server Name)</span>
+            <input id="editSrvSni" type="text" class="text-input" placeholder="www.microsoft.com" />
+          </label>
+          <label class="field-item">
+            <span>uTLS Fingerprint</span>
+            <input id="editSrvFp" type="text" class="text-input" placeholder="chrome" />
+          </label>
+          <label class="field-item">
+            <span>Flow (VLESS)</span>
+            <input id="editSrvFlow" type="text" class="text-input" placeholder="xtls-rprx-vision" />
+          </label>
+          <label class="field-item manual-only">
+            <span>Транспорт / Path (WS/HTTPUpgrade/gRPC)</span>
+            <input id="editSrvPath" type="text" class="text-input" placeholder="/ws или serviceName" />
+          </label>
+          <label class="field-item manual-only">
+            <span>Reality PublicKey (pbk)</span>
+            <input id="editSrvPbk" type="text" class="text-input" />
+          </label>
+          <label class="field-item manual-only">
+            <span>Reality ShortId (sid) / WG Peer PublicKey</span>
+            <input id="editSrvExtraKey" type="text" class="text-input" />
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button id="btnSaveServerEdit" class="primary-btn">Сохранить сервер</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- QR Export Modal -->
+    <div id="qrExportModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="qrExportTitle">QR-код сервера</h3>
+          <button class="modal-close" data-close="qrExportModal">✕</button>
+        </div>
+        <div class="modal-body" style="align-items:center;text-align:center">
+          <div id="qrBox" class="qr-box"></div>
+          <textarea id="qrExportUri" class="text-area" rows="3" readonly style="width:100%;font-size:11px"></textarea>
+        </div>
+        <div class="modal-footer">
+          <button id="btnCopyQrUri" class="primary-btn">Копировать ссылку</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Toast Stack -->
     <div id="toastStack" class="toast-stack"></div>
   </div>
 
   <script src="/themes.js"></script>
   <script src="/jsqr.min.js"></script>
+  <script src="/qrcode.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

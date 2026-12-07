@@ -101,6 +101,9 @@ pub fn parse_single_uri(raw: &str) -> Result<ServerProfile, String> {
     if profile.name.trim().is_empty() {
         profile.name = format!("{} {}:{}", profile.protocol.label(), profile.host, profile.port);
     }
+    if profile.country_code.is_none() {
+        profile.country_code = infer_country_code(&profile.name);
+    }
     assign_unique_id(&mut profile, 0);
     Ok(profile)
 }
@@ -433,6 +436,7 @@ pub fn parse_wireguard_conf(conf: &str, name_hint: &str) -> Result<ServerProfile
         host,
         port,
         credential: private_key.clone(),
+        country_code: infer_country_code(name_hint),
         wireguard: Some(WireGuardSettings {
             private_key,
             peer_public_key,
@@ -495,7 +499,7 @@ fn normalize_network(net: &str) -> String {
         "ws" | "websocket" => "ws".to_string(),
         "grpc" => "grpc".to_string(),
         "http" | "h2" | "http2" => "http".to_string(),
-        "httpupgrade" => "httpupgrade".to_string(),
+        "httpupgrade" | "xhttp" | "splithttp" => "httpupgrade".to_string(),
         _ => "tcp".to_string(),
     }
 }
@@ -654,6 +658,182 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Infers a 2-letter ISO country code from flag emojis or common location keywords.
+pub fn infer_country_code(name: &str) -> Option<String> {
+    // Detect Unicode regional indicator pairs (e.g. 🇳🇱, 🇩🇪, 🇺🇸)
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        let code = c as u32;
+        if (0x1F1E6..=0x1F1FF).contains(&code)
+            && let Some(&next) = chars.peek()
+        {
+            let next_code = next as u32;
+            if (0x1F1E6..=0x1F1FF).contains(&next_code) {
+                let a = (b'A' + (code - 0x1F1E6) as u8) as char;
+                let b = (b'A' + (next_code - 0x1F1E6) as u8) as char;
+                return Some(format!("{a}{b}"));
+            }
+        }
+    }
+
+    let upper = name.to_ascii_uppercase();
+    let tokens: &[(&[&str], &str)] = &[
+        (&["NETHERLANDS", "AMSTERDAM", "[NL]", " NL ", "-NL"], "NL"),
+        (&["GERMANY", "FRANKFURT", "BERLIN", "[DE]", " DE ", "-DE"], "DE"),
+        (&["FINLAND", "HELSINKI", "[FI]", " FI ", "-FI"], "FI"),
+        (&["UNITED STATES", "USA", "NEW YORK", "ASHBURN", "[US]", " US "], "US"),
+        (&["UNITED KINGDOM", "LONDON", "[UK]", "[GB]", " UK ", " GB "], "GB"),
+        (&["FRANCE", "PARIS", "[FR]", " FR "], "FR"),
+        (&["SWEDEN", "STOCKHOLM", "[SE]", " SE "], "SE"),
+        (&["SWITZERLAND", "ZURICH", "[CH]", " CH "], "CH"),
+        (&["POLAND", "WARSAW", "[PL]", " PL "], "PL"),
+        (&["TURKEY", "ISTANBUL", "[TR]", " TR "], "TR"),
+        (&["SINGAPORE", "[SG]", " SG "], "SG"),
+        (&["JAPAN", "TOKYO", "[JP]", " JP "], "JP"),
+        (&["RUSSIA", "MOSCOW", "[RU]", " RU "], "RU"),
+        (&["ESTONIA", "TALLINN", "[EE]", " EE "], "EE"),
+        (&["LATVIA", "RIGA", "[LV]", " LV "], "LV"),
+        (&["AUSTRIA", "VIENNA", "[AT]", " AT "], "AT"),
+        (&["CANADA", "TORONTO", "[CA]", " CA "], "CA"),
+    ];
+    let padded = format!(" {upper} ");
+    for (keys, cc) in tokens {
+        if keys.iter().any(|k| padded.contains(k)) {
+            return Some((*cc).to_string());
+        }
+    }
+    None
+}
+
+/// Returns the stored raw URI or rebuilds a standard share URI from edited `ServerProfile` fields.
+pub fn build_share_uri(server: &ServerProfile) -> String {
+    if let Some(raw) = &server.raw_uri
+        && !raw.trim().is_empty()
+    {
+        return raw.clone();
+    }
+
+    let host_part = if server.host.contains(':') && !server.host.starts_with('[') {
+        format!("[{}]", server.host)
+    } else {
+        server.host.clone()
+    };
+
+    match server.protocol {
+        Protocol::Vmess => {
+            let v = serde_json::json!({
+                "v": "2",
+                "ps": server.name,
+                "add": server.host,
+                "port": server.port,
+                "id": server.credential,
+                "aid": server.alter_id,
+                "scy": server.method.clone().unwrap_or_else(|| "auto".to_string()),
+                "net": server.transport.network,
+                "host": server.transport.host.clone().unwrap_or_default(),
+                "path": server.transport.path.clone().unwrap_or_default(),
+                "tls": if server.tls.enabled { "tls" } else { "" },
+                "sni": server.tls.server_name.clone().unwrap_or_default(),
+                "fp": server.tls.fingerprint.clone().unwrap_or_default(),
+            });
+            let b64 = general_purpose::STANDARD.encode(v.to_string().as_bytes());
+            format!("vmess://{b64}")
+        }
+        Protocol::Shadowsocks => {
+            let method = server.method.as_deref().unwrap_or("aes-256-gcm");
+            let userinfo = general_purpose::URL_SAFE_NO_PAD
+                .encode(format!("{method}:{}", server.credential).as_bytes());
+            if let Ok(mut url) = Url::parse(&format!("ss://{userinfo}@{host_part}:{}", server.port)) {
+                url.set_fragment(Some(&server.name));
+                return url.to_string();
+            }
+            format!("ss://{userinfo}@{host_part}:{}", server.port)
+        }
+        Protocol::Vless | Protocol::Trojan | Protocol::Hysteria2 | Protocol::Tuic => {
+            let scheme = match server.protocol {
+                Protocol::Vless => "vless",
+                Protocol::Trojan => "trojan",
+                Protocol::Hysteria2 => "hysteria2",
+                Protocol::Tuic => "tuic",
+                _ => "vless",
+            };
+            let base = format!("https://{host_part}:{}", server.port);
+            if let Ok(mut url) = Url::parse(&base) {
+                if server.protocol == Protocol::Tuic {
+                    let (u, p) = server.credential.split_once(':').unwrap_or((&server.credential, ""));
+                    let _ = url.set_username(u);
+                    let _ = url.set_password(Some(p));
+                } else {
+                    let _ = url.set_username(&server.credential);
+                }
+                {
+                    let mut qp = url.query_pairs_mut();
+                    qp.append_pair("type", &server.transport.network);
+                    qp.append_pair("security", &server.tls.security);
+                    if let Some(sni) = &server.tls.server_name {
+                        qp.append_pair("sni", sni);
+                    }
+                    if let Some(fp) = &server.tls.fingerprint {
+                        qp.append_pair("fp", fp);
+                    }
+                    if let Some(pbk) = &server.tls.reality_public_key {
+                        qp.append_pair("pbk", pbk);
+                    }
+                    if let Some(sid) = &server.tls.reality_short_id {
+                        qp.append_pair("sid", sid);
+                    }
+                    if let Some(flow) = &server.flow {
+                        qp.append_pair("flow", flow);
+                    }
+                    if let Some(host) = &server.transport.host {
+                        qp.append_pair("host", host);
+                    }
+                    if let Some(path) = &server.transport.path {
+                        qp.append_pair("path", path);
+                    }
+                    if let Some(obfs) = &server.obfs {
+                        qp.append_pair("obfs", obfs);
+                    }
+                    if let Some(obfs_pw) = &server.obfs_password {
+                        qp.append_pair("obfs-password", obfs_pw);
+                    }
+                    if server.tls.insecure {
+                        qp.append_pair("insecure", "1");
+                    }
+                }
+                url.set_fragment(Some(&server.name));
+                let s = url.to_string();
+                return format!("{scheme}{}", s.strip_prefix("https").unwrap_or(&s));
+            }
+            format!("{scheme}://{}@{host_part}:{}", server.credential, server.port)
+        }
+        Protocol::WireGuard => {
+            let wg = server.wireguard.clone().unwrap_or_default();
+            let base = format!("https://{host_part}:{}", server.port);
+            if let Ok(mut url) = Url::parse(&base) {
+                let _ = url.set_username(&wg.private_key);
+                {
+                    let mut qp = url.query_pairs_mut();
+                    qp.append_pair("publickey", &wg.peer_public_key);
+                    if !wg.local_addresses.is_empty() {
+                        qp.append_pair("address", &wg.local_addresses.join(","));
+                    }
+                    if let Some(mtu) = wg.mtu {
+                        qp.append_pair("mtu", &mtu.to_string());
+                    }
+                    if let Some(psk) = &wg.preshared_key {
+                        qp.append_pair("presharedkey", psk);
+                    }
+                }
+                url.set_fragment(Some(&server.name));
+                let s = url.to_string();
+                return format!("wireguard{}", s.strip_prefix("https").unwrap_or(&s));
+            }
+            format!("wireguard://{}@{host_part}:{}", wg.private_key, server.port)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,9 +844,24 @@ mod tests {
         let p = parse_single_uri(uri).unwrap();
         assert_eq!(p.protocol, Protocol::Vless);
         assert_eq!(p.name, "NL Reality");
+        assert_eq!(p.country_code.as_deref(), Some("NL"));
         assert_eq!(p.tls.security, "reality");
         assert_eq!(p.tls.reality_public_key.as_deref(), Some("publickey123"));
         assert_eq!(p.flow.as_deref(), Some("xtls-rprx-vision"));
+    }
+
+    #[test]
+    fn normalizes_xhttp_and_rebuilds_share_uri() {
+        let uri = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=cdn.example.com&type=xhttp&path=%2Fxhttp#%F0%9F%87%A9%F0%9F%87%AA%20Frankfurt";
+        let mut p = parse_single_uri(uri).unwrap();
+        assert_eq!(p.transport.network, "httpupgrade");
+        assert_eq!(p.country_code.as_deref(), Some("DE"));
+        p.raw_uri = None;
+        let rebuilt = build_share_uri(&p);
+        assert!(rebuilt.starts_with("vless://"));
+        let p2 = parse_single_uri(&rebuilt).unwrap();
+        assert_eq!(p2.host, "example.com");
+        assert_eq!(p2.transport.path.as_deref(), Some("/xhttp"));
     }
 
     #[test]

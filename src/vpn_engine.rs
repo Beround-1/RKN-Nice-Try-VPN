@@ -1,7 +1,8 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::{BufRead, BufReader},
-    path::PathBuf,
+    net::TcpListener,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, RwLock,
@@ -14,20 +15,23 @@ use reqwest::Proxy;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use crate::{
     bandwidth::BandwidthTracker,
     config::{
-        AppConfig, active_singbox_config_path, core_dir, servers_file_path, singbox_exe_path,
-        subscriptions_file_path,
+        AppConfig, active_singbox_config_path, app_data_dir, core_dir, rules_dir,
+        servers_file_path, singbox_exe_path, srs_geoip_ru_path, srs_geosite_ads_path,
+        srs_geosite_ru_path, subscriptions_file_path,
     },
     models::{
-        ActiveConnection, CoreStatus, ExitIpInfo, ServerProfile, SpeedPoint, StateSnapshot,
-        Subscription, ToastNotification, UpdateBannerInfo, VpnStatus,
+        ActiveConnection, CoreStatus, DiagnosticsResult, ExitIpInfo, Protocol, RulesStatus,
+        ServerProfile, SpeedPoint, StateSnapshot, Subscription, TlsSettings, ToastNotification,
+        TransportSettings, UpdateBannerInfo, VpnStatus, WireGuardSettings,
     },
-    parser::{parse_import_text, parse_wireguard_conf},
-    singbox::build_singbox_config,
+    parser::{build_share_uri, infer_country_code, parse_import_text, parse_wireguard_conf},
+    singbox::{build_probe_config, build_singbox_config, node_tag},
 };
 
 #[cfg(target_os = "windows")]
@@ -37,12 +41,51 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const SINGBOX_DOWNLOAD_URL: &str = "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-windows-amd64.zip";
+const SRS_GEOSITE_RU_URL: &str =
+    "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ru.srs";
+const SRS_GEOIP_RU_URL: &str =
+    "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ru.srs";
+const SRS_GEOSITE_ADS_URL: &str =
+    "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs";
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ServerUpdatePatch {
+    pub name: Option<String>,
+    pub group: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub credential: Option<String>,
+    pub sni: Option<String>,
+    pub fingerprint: Option<String>,
+    pub flow: Option<String>,
+    pub favorite: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManualServerReq {
+    pub name: String,
+    pub group: Option<String>,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    pub credential: String,
+    pub sni: Option<String>,
+    pub fingerprint: Option<String>,
+    pub flow: Option<String>,
+    pub network: Option<String>,
+    pub path: Option<String>,
+    pub pbk: Option<String>,
+    pub sid: Option<String>,
+    pub wg_public_key: Option<String>,
+    pub wg_address: Option<String>,
+}
 
 struct MutableEngine {
     vpn_status: VpnStatus,
     vpn_error: Option<String>,
     connected_since: Option<u64>,
     active_server_id: Option<String>,
+    loaded_node_ids: Vec<String>,
     exit_ip: Option<ExitIpInfo>,
     download_bps: u64,
     upload_bps: u64,
@@ -52,6 +95,9 @@ struct MutableEngine {
     prev_total_up: u64,
     ping_in_progress: bool,
     core_installing: bool,
+    rules_updating: bool,
+    diagnostics_running: bool,
+    diagnostics: Option<DiagnosticsResult>,
     core_version: Option<String>,
     servers: Vec<ServerProfile>,
     subscriptions: Vec<Subscription>,
@@ -62,6 +108,7 @@ struct MutableEngine {
     child: Option<Child>,
     proxy_applied: bool,
     kill_switch_blocked: bool,
+    sub_tick_counter: u64,
 }
 
 #[derive(Clone)]
@@ -76,12 +123,17 @@ pub struct VpnEngine {
 
 impl VpnEngine {
     pub fn new(config: Arc<RwLock<AppConfig>>, bandwidth: Arc<BandwidthTracker>) -> Self {
-        let servers = load_json_vec::<ServerProfile>(&servers_file_path());
+        let mut servers = load_json_vec::<ServerProfile>(&servers_file_path());
+        for s in &mut servers {
+            if s.country_code.is_none() {
+                s.country_code = infer_country_code(&s.name);
+            }
+        }
         let subscriptions = load_json_vec::<Subscription>(&subscriptions_file_path());
         let core_version = probe_singbox_version();
 
         let http_client = reqwest::Client::builder()
-            .user_agent("AetherVPN/1.0")
+            .user_agent("RKN-Nice-Try-VPN/1.1")
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_default();
@@ -94,6 +146,7 @@ impl VpnEngine {
                 vpn_error: None,
                 connected_since: None,
                 active_server_id: None,
+                loaded_node_ids: Vec::new(),
                 exit_ip: None,
                 download_bps: 0,
                 upload_bps: 0,
@@ -103,6 +156,9 @@ impl VpnEngine {
                 prev_total_up: 0,
                 ping_in_progress: false,
                 core_installing: false,
+                rules_updating: false,
+                diagnostics_running: false,
+                diagnostics: None,
                 core_version,
                 servers,
                 subscriptions,
@@ -113,6 +169,7 @@ impl VpnEngine {
                 child: None,
                 proxy_applied: false,
                 kill_switch_blocked: false,
+                sub_tick_counter: 0,
             })),
             toast_seq: Arc::new(AtomicU64::new(1)),
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -165,6 +222,10 @@ impl VpnEngine {
         let installed = core_exe.exists();
         let is_admin = is_running_as_admin();
 
+        let gs_ru = srs_geosite_ru_path().exists();
+        let gi_ru = srs_geoip_ru_path().exists();
+        let gs_ads = srs_geosite_ads_path().exists();
+
         StateSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             vpn_status: guard.vpn_status,
@@ -186,6 +247,15 @@ impl VpnEngine {
                 tun_available: installed && is_admin,
                 installing: guard.core_installing,
             },
+            rules: RulesStatus {
+                installed: gs_ru && gi_ru && gs_ads,
+                geosite_ru: gs_ru,
+                geoip_ru: gi_ru,
+                geosite_ads: gs_ads,
+                updating: guard.rules_updating,
+            },
+            diagnostics: guard.diagnostics.clone(),
+            diagnostics_running: guard.diagnostics_running,
             servers: guard.servers.clone(),
             subscriptions: guard.subscriptions.clone(),
             connections: guard.connections.clone(),
@@ -216,8 +286,9 @@ impl VpnEngine {
         }
         let count = imported.len();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for srv in imported {
+        for mut srv in imported {
             if let Some(existing) = guard.servers.iter_mut().find(|s| s.id == srv.id) {
+                srv.favorite = existing.favorite;
                 *existing = srv;
             } else {
                 guard.servers.push(srv);
@@ -246,6 +317,197 @@ impl VpnEngine {
         drop(guard);
         self.ensure_selected_server();
         Ok(1)
+    }
+
+    pub fn create_manual_server(&self, req: ManualServerReq) -> Result<ServerProfile, String> {
+        let proto = match req.protocol.trim().to_ascii_lowercase().as_str() {
+            "vless" => Protocol::Vless,
+            "vmess" => Protocol::Vmess,
+            "trojan" => Protocol::Trojan,
+            "shadowsocks" | "ss" => Protocol::Shadowsocks,
+            "hysteria2" | "hy2" => Protocol::Hysteria2,
+            "tuic" => Protocol::Tuic,
+            "wireguard" | "wg" => Protocol::WireGuard,
+            _ => return Err("Unsupported protocol".to_string()),
+        };
+
+        let host = req.host.trim().to_string();
+        if host.is_empty() || req.port == 0 {
+            return Err("Host and port are required".to_string());
+        }
+
+        let mut h = Sha256::new();
+        h.update(req.name.as_bytes());
+        h.update(host.as_bytes());
+        h.update(req.port.to_string().as_bytes());
+        h.update(now_unix_secs().to_string().as_bytes());
+        let id = format!("srv_{}", &hex::encode(h.finalize())[..12]);
+
+        let sec = if proto == Protocol::Vless && req.pbk.as_ref().is_some_and(|s| !s.trim().is_empty()) {
+            "reality".to_string()
+        } else if req.sni.as_ref().is_some_and(|s| !s.trim().is_empty())
+            || matches!(proto, Protocol::Trojan | Protocol::Hysteria2 | Protocol::Tuic)
+        {
+            "tls".to_string()
+        } else {
+            "none".to_string()
+        };
+
+        let wg = if proto == Protocol::WireGuard {
+            Some(WireGuardSettings {
+                private_key: req.credential.trim().to_string(),
+                peer_public_key: req.wg_public_key.unwrap_or_default().trim().to_string(),
+                preshared_key: None,
+                local_addresses: vec![
+                    req.wg_address
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "10.0.0.2/32".to_string()),
+                ],
+                mtu: Some(1420),
+                reserved: None,
+            })
+        } else {
+            None
+        };
+
+        let srv = ServerProfile {
+            id,
+            name: if req.name.trim().is_empty() {
+                format!("{} {host}:{}", proto.label(), req.port)
+            } else {
+                req.name.trim().to_string()
+            },
+            group: req
+                .group
+                .filter(|g| !g.trim().is_empty())
+                .unwrap_or_else(|| "Manual".to_string()),
+            protocol: proto,
+            host: host.clone(),
+            port: req.port,
+            credential: req.credential.trim().to_string(),
+            flow: req.flow.filter(|s| !s.trim().is_empty()),
+            method: if proto == Protocol::Shadowsocks {
+                Some("aes-256-gcm".to_string())
+            } else {
+                None
+            },
+            tls: TlsSettings {
+                enabled: sec != "none",
+                security: sec,
+                server_name: req.sni.filter(|s| !s.trim().is_empty()).or(Some(host)),
+                fingerprint: req.fingerprint.filter(|s| !s.trim().is_empty()),
+                reality_public_key: req.pbk.filter(|s| !s.trim().is_empty()),
+                reality_short_id: req.sid.filter(|s| !s.trim().is_empty()),
+                ..Default::default()
+            },
+            transport: TransportSettings {
+                network: req
+                    .network
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "tcp".to_string()),
+                path: req.path.filter(|s| !s.trim().is_empty()),
+                ..Default::default()
+            },
+            wireguard: wg,
+            country_code: infer_country_code(&req.name),
+            ..Default::default()
+        };
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.servers.push(srv.clone());
+        save_json_vec(&servers_file_path(), &guard.servers);
+        drop(guard);
+        self.ensure_selected_server();
+        Ok(srv)
+    }
+
+    pub fn update_server(&self, id: &str, patch: ServerUpdatePatch) -> Result<ServerProfile, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(srv) = guard.servers.iter_mut().find(|s| s.id == id) else {
+            return Err("Server not found".to_string());
+        };
+        let mut edited_conn = false;
+        if let Some(name) = patch.name {
+            let trimmed = name.trim().to_string();
+            if !trimmed.is_empty() {
+                srv.name = trimmed;
+                srv.country_code = infer_country_code(&srv.name);
+                edited_conn = true;
+            }
+        }
+        if let Some(group) = patch.group {
+            let trimmed = group.trim().to_string();
+            if !trimmed.is_empty() {
+                srv.group = trimmed;
+            }
+        }
+        if let Some(host) = patch.host {
+            let trimmed = host.trim().to_string();
+            if !trimmed.is_empty() {
+                srv.host = trimmed;
+                edited_conn = true;
+            }
+        }
+        if let Some(port) = patch.port
+            && port > 0
+        {
+            srv.port = port;
+            edited_conn = true;
+        }
+        if let Some(cred) = patch.credential {
+            let trimmed = cred.trim().to_string();
+            if !trimmed.is_empty() {
+                srv.credential = trimmed;
+                if let Some(wg) = srv.wireguard.as_mut() {
+                    wg.private_key = srv.credential.clone();
+                }
+                edited_conn = true;
+            }
+        }
+        if let Some(sni) = patch.sni {
+            let trimmed = sni.trim().to_string();
+            srv.tls.server_name = if trimmed.is_empty() { None } else { Some(trimmed) };
+            edited_conn = true;
+        }
+        if let Some(fp) = patch.fingerprint {
+            let trimmed = fp.trim().to_string();
+            srv.tls.fingerprint = if trimmed.is_empty() { None } else { Some(trimmed) };
+            edited_conn = true;
+        }
+        if let Some(flow) = patch.flow {
+            let trimmed = flow.trim().to_string();
+            srv.flow = if trimmed.is_empty() { None } else { Some(trimmed) };
+            edited_conn = true;
+        }
+        if let Some(fav) = patch.favorite {
+            srv.favorite = fav;
+        }
+        if edited_conn {
+            srv.raw_uri = None;
+        }
+        let updated = srv.clone();
+        save_json_vec(&servers_file_path(), &guard.servers);
+        Ok(updated)
+    }
+
+    pub fn toggle_favorite(&self, id: &str) -> Result<bool, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(srv) = guard.servers.iter_mut().find(|s| s.id == id) else {
+            return Err("Server not found".to_string());
+        };
+        srv.favorite = !srv.favorite;
+        let fav = srv.favorite;
+        save_json_vec(&servers_file_path(), &guard.servers);
+        Ok(fav)
+    }
+
+    pub fn get_server_uri(&self, id: &str) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .servers
+            .iter()
+            .find(|s| s.id == id)
+            .map(build_share_uri)
     }
 
     pub async fn add_or_refresh_subscription(
@@ -324,6 +586,17 @@ impl VpnEngine {
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_favs: HashMap<String, bool> = guard
+                .servers
+                .iter()
+                .filter(|s| s.subscription_id.as_deref() == Some(sub_id.as_str()))
+                .map(|s| (s.id.clone(), s.favorite))
+                .collect();
+            for s in &mut parsed {
+                if let Some(&fav) = prev_favs.get(&s.id) {
+                    s.favorite = fav;
+                }
+            }
             guard
                 .servers
                 .retain(|s| s.subscription_id.as_deref() != Some(sub_id.as_str()));
@@ -369,26 +642,53 @@ impl VpnEngine {
     }
 
     pub fn select_server(&self, server_id: &str) {
-        let exists = {
+        let (exists, connected, in_loaded) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.servers.iter().any(|s| s.id == server_id)
+            let ex = guard.servers.iter().any(|s| s.id == server_id);
+            let conn = guard.vpn_status == VpnStatus::Connected;
+            let loaded = guard.loaded_node_ids.iter().any(|id| id == server_id);
+            (ex, conn, loaded)
         };
         if !exists {
             return;
         }
-        {
+        let (clash_port, mixed_port) = {
             let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
             cfg.selected_server_id = Some(server_id.to_string());
             let _ = cfg.save();
-        }
-        let is_connected = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            matches!(
-                guard.vpn_status,
-                VpnStatus::Connected | VpnStatus::Connecting
-            )
+            (cfg.clash_api_port, cfg.mixed_port)
         };
-        if is_connected {
+
+        if connected && in_loaded {
+            {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.active_server_id = Some(server_id.to_string());
+                guard.exit_ip = None;
+            }
+            let eng = self.clone();
+            let target_tag = node_tag(server_id);
+            tokio::spawn(async move {
+                let url = format!("http://127.0.0.1:{clash_port}/proxies/proxy");
+                let ok = eng
+                    .http_client
+                    .put(&url)
+                    .json(&serde_json::json!({ "name": target_tag }))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success());
+                if ok {
+                    eng.push_log(format!("[Aether] Instant switch -> {target_tag}"));
+                    eng.refresh_exit_ip(mixed_port).await;
+                }
+            });
+            return;
+        }
+
+        let is_connecting = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(guard.vpn_status, VpnStatus::Connected | VpnStatus::Connecting)
+        };
+        if is_connecting {
             let engine = self.clone();
             let id = server_id.to_string();
             tokio::spawn(async move {
@@ -397,33 +697,89 @@ impl VpnEngine {
         }
     }
 
+    pub async fn set_auto_failover(&self, enabled: bool) {
+        let (clash_port, mixed_port, active_id) = {
+            let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+            cfg.auto_failover = enabled;
+            let _ = cfg.save();
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                cfg.clash_api_port,
+                cfg.mixed_port,
+                guard
+                    .active_server_id
+                    .clone()
+                    .or_else(|| cfg.selected_server_id.clone()),
+            )
+        };
+
+        let connected = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.vpn_status == VpnStatus::Connected
+        };
+        if !connected {
+            return;
+        }
+        let target = if enabled {
+            "auto".to_string()
+        } else if let Some(id) = active_id {
+            node_tag(&id)
+        } else {
+            return;
+        };
+        let url = format!("http://127.0.0.1:{clash_port}/proxies/proxy");
+        if self
+            .http_client
+            .put(&url)
+            .json(&serde_json::json!({ "name": target }))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            self.push_log(format!("[Aether] Selector switched to {target}"));
+            self.refresh_exit_ip(mixed_port).await;
+        }
+    }
+
     pub async fn ping_all_servers(&self) {
-        let targets: Vec<(String, String, u16)> = {
+        let (servers, connected, loaded_ids, clash_port) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.ping_in_progress {
                 return;
             }
             guard.ping_in_progress = true;
-            guard
-                .servers
-                .iter()
-                .map(|s| (s.id.clone(), s.host.clone(), s.port))
-                .collect()
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.servers.clone(),
+                guard.vpn_status == VpnStatus::Connected,
+                guard.loaded_node_ids.clone(),
+                cfg.clash_api_port,
+            )
         };
 
-        let mut handles = Vec::with_capacity(targets.len());
-        for (id, host, port) in targets {
-            handles.push(tokio::spawn(async move {
-                let latency = tcp_ping_ms(&host, port).await;
-                (id, latency)
-            }));
+        if servers.is_empty() {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.ping_in_progress = false;
+            return;
         }
 
-        let mut results = HashMap::new();
-        for h in handles {
-            if let Ok((id, latency)) = h.await {
-                results.insert(id, latency);
+        let mut results: HashMap<String, Option<u32>> = HashMap::new();
+        let core_exe = singbox_exe_path();
+
+        if connected && !loaded_ids.is_empty() {
+            let (in_loaded, fallback): (Vec<ServerProfile>, Vec<ServerProfile>) = servers
+                .into_iter()
+                .partition(|s| loaded_ids.iter().any(|id| id == &s.id));
+            results.extend(self.clash_urltest_batch(clash_port, &in_loaded).await);
+            results.extend(tcp_ping_batch(&fallback).await);
+        } else if core_exe.exists() {
+            if let Some(probe_res) = self.run_probe_urltest_batch(&core_exe, &servers).await {
+                results.extend(probe_res);
+            } else {
+                results.extend(tcp_ping_batch(&servers).await);
             }
+        } else {
+            results.extend(tcp_ping_batch(&servers).await);
         }
 
         let now = now_unix_secs();
@@ -436,6 +792,105 @@ impl VpnEngine {
         }
         guard.ping_in_progress = false;
         save_json_vec(&servers_file_path(), &guard.servers);
+    }
+
+    async fn clash_urltest_batch(
+        &self,
+        clash_port: u16,
+        servers: &[ServerProfile],
+    ) -> HashMap<String, Option<u32>> {
+        #[derive(Deserialize)]
+        struct DelayResp {
+            delay: Option<u32>,
+        }
+        let sem = Arc::new(Semaphore::new(16));
+        let mut handles = Vec::with_capacity(servers.len());
+        for srv in servers {
+            let id = srv.id.clone();
+            let tag = node_tag(&id);
+            let client = self.http_client.clone();
+            let sem_c = Arc::clone(&sem);
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_c.acquire().await;
+                let url = format!(
+                    "http://127.0.0.1:{clash_port}/proxies/{tag}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3500"
+                );
+                let ms = match client.get(&url).timeout(Duration::from_millis(4200)).send().await {
+                    Ok(resp) if resp.status().is_success() => resp
+                        .json::<DelayResp>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.delay)
+                        .filter(|&ms| ms > 0),
+                    _ => None,
+                };
+                (id, ms)
+            }));
+        }
+        let mut out = HashMap::new();
+        for h in handles {
+            if let Ok((id, ms)) = h.await {
+                out.insert(id, ms);
+            }
+        }
+        out
+    }
+
+    async fn run_probe_urltest_batch(
+        &self,
+        core_exe: &Path,
+        servers: &[ServerProfile],
+    ) -> Option<HashMap<String, Option<u32>>> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        drop(listener);
+
+        let (probe_cfg, loaded_ids) = build_probe_config(servers, port);
+        let probe_path = app_data_dir().join("probe-config.json");
+        if let Some(parent) = probe_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let json_str = serde_json::to_string_pretty(&probe_cfg).ok()?;
+        std::fs::write(&probe_path, json_str.as_bytes()).ok()?;
+
+        let mut cmd = Command::new(core_exe);
+        cmd.args(["run", "-c", &probe_path.to_string_lossy()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = std::fs::remove_file(&probe_path);
+                return None;
+            }
+        };
+
+        let mut ready = false;
+        for _ in 0..20 {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        let mut results = HashMap::new();
+        if ready {
+            let (in_loaded, fallback): (Vec<ServerProfile>, Vec<ServerProfile>) = servers
+                .iter()
+                .cloned()
+                .partition(|s| loaded_ids.iter().any(|id| id == &s.id));
+            results.extend(self.clash_urltest_batch(port, &in_loaded).await);
+            results.extend(tcp_ping_batch(&fallback).await);
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&probe_path);
+        if ready { Some(results) } else { None }
     }
 
     pub async fn connect_fastest(&self) -> Result<(), String> {
@@ -462,10 +917,10 @@ impl VpnEngine {
     }
 
     pub async fn connect(&self, server_id: Option<String>) -> Result<(), String> {
-        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
         if cfg.vpn_mode == "tun" && !is_running_as_admin() {
             let msg = if cfg.language == "ru" {
-                "Для режима TUN требуются права администратора. Нажмите «Перезапустить как Администратор» в шапке или используйте Системный прокси."
+                "Для режима TUN требуются права администратора. Нажмите «Админ (TUN)» в шапке или используйте Системный прокси."
             } else {
                 "TUN mode requires Administrator privileges. Elevate or switch to System Proxy."
             };
@@ -480,13 +935,15 @@ impl VpnEngine {
             return Err(msg.to_string());
         }
 
-        let target_server = {
+        let explicit_pick = server_id.is_some();
+        let (all_servers, target_server) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let wanted = server_id.or_else(|| cfg.selected_server_id.clone());
-            wanted
+            let picked = wanted
                 .as_ref()
                 .and_then(|id| guard.servers.iter().find(|s| &s.id == id).cloned())
-                .or_else(|| guard.servers.first().cloned())
+                .or_else(|| guard.servers.first().cloned());
+            (guard.servers.clone(), picked)
         };
 
         let Some(server) = target_server else {
@@ -499,14 +956,21 @@ impl VpnEngine {
             return Err(msg.to_string());
         };
 
+        if explicit_pick {
+            cfg.auto_failover = false;
+        }
+
         // Stop existing session if running
         self.stop_child_only();
+
+        let (sb_cfg, loaded_ids) = build_singbox_config(&all_servers, &server, &cfg);
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.vpn_status = VpnStatus::Connecting;
             guard.vpn_error = None;
             guard.active_server_id = Some(server.id.clone());
+            guard.loaded_node_ids = loaded_ids;
             guard.exit_ip = None;
             guard.session_down_bytes = 0;
             guard.session_up_bytes = 0;
@@ -516,7 +980,6 @@ impl VpnEngine {
             guard.kill_switch_blocked = false;
         }
 
-        let sb_cfg = build_singbox_config(&server, &cfg);
         let cfg_path = active_singbox_config_path();
         if let Some(parent) = cfg_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -526,7 +989,6 @@ impl VpnEngine {
         std::fs::write(&cfg_path, pretty.as_bytes())
             .map_err(|e| format!("Failed writing sing-box config: {e}"))?;
 
-        // Validate config via `sing-box check` before spawning
         let check_out = run_hidden_command(&core_exe, &["check", "-c", &cfg_path.to_string_lossy()]);
         match check_out {
             Ok(out) if !out.status.success() => {
@@ -582,7 +1044,6 @@ impl VpnEngine {
             guard.child = Some(child);
         }
 
-        // Wait up to 4 seconds for mixed port or clash API port to start listening
         let clash_port = cfg.clash_api_port;
         let mixed_port = cfg.mixed_port;
         let mut ready = false;
@@ -641,6 +1102,7 @@ impl VpnEngine {
         guard.vpn_status = VpnStatus::Disconnected;
         guard.vpn_error = None;
         guard.connected_since = None;
+        guard.loaded_node_ids.clear();
         guard.exit_ip = None;
         guard.download_bps = 0;
         guard.upload_bps = 0;
@@ -742,6 +1204,157 @@ impl VpnEngine {
         Ok(())
     }
 
+    /// Downloads official SagerNet binary `.srs` rule-set databases atomically into `rules_dir()`.
+    pub async fn update_rule_sets(&self) -> Result<(), String> {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.rules_updating {
+                return Err("Rule-sets update already in progress".to_string());
+            }
+            guard.rules_updating = true;
+        }
+
+        let targets = [
+            (SRS_GEOSITE_RU_URL, srs_geosite_ru_path()),
+            (SRS_GEOIP_RU_URL, srs_geoip_ru_path()),
+            (SRS_GEOSITE_ADS_URL, srs_geosite_ads_path()),
+        ];
+
+        let dir = rules_dir();
+        let res: Result<(), String> = async {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("Rules dir error: {e}"))?;
+            for (url, dest) in targets {
+                let resp = self
+                    .http_client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Rule download error: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP {} for {url}", resp.status().as_u16()));
+                }
+                let bytes = resp.bytes().await.map_err(|e| format!("Read error: {e}"))?;
+                let tmp = dest.with_extension("srs.tmp");
+                std::fs::write(&tmp, &bytes).map_err(|e| format!("Write error: {e}"))?;
+                if dest.exists() {
+                    let _ = std::fs::remove_file(&dest);
+                }
+                std::fs::rename(&tmp, &dest).map_err(|e| format!("Rename error: {e}"))?;
+            }
+            Ok(())
+        }
+        .await;
+
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.rules_updating = false;
+        }
+
+        match res {
+            Ok(()) => {
+                self.push_toast("Базы маршрутизации .srs обновлены", false);
+                Ok(())
+            }
+            Err(err) => {
+                self.push_toast(format!("Ошибка обновления .srs: {err}"), true);
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs live tunnel speedtest and Exit IP / Cloudflare trace leak verification.
+    pub async fn run_diagnostics(&self) -> DiagnosticsResult {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.diagnostics_running {
+                return guard.diagnostics.clone().unwrap_or_default();
+            }
+            guard.diagnostics_running = true;
+        }
+
+        let (connected, mixed_port, dns_protect) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.vpn_status == VpnStatus::Connected,
+                cfg.mixed_port,
+                cfg.dns_protect,
+            )
+        };
+
+        let client_res = if connected {
+            Proxy::all(format!("http://127.0.0.1:{mixed_port}"))
+                .map_err(|e| e.to_string())
+                .and_then(|proxy| {
+                    reqwest::Client::builder()
+                        .proxy(proxy)
+                        .user_agent("RKN-Nice-Try-VPN-Diag/1.1")
+                        .timeout(Duration::from_secs(12))
+                        .build()
+                        .map_err(|e| e.to_string())
+                })
+        } else {
+            reqwest::Client::builder()
+                .user_agent("RKN-Nice-Try-VPN-Diag/1.1")
+                .timeout(Duration::from_secs(12))
+                .build()
+                .map_err(|e| e.to_string())
+        };
+
+        let mut diag = DiagnosticsResult {
+            tested_at: now_unix_secs(),
+            connected,
+            dns_protect,
+            ..Default::default()
+        };
+
+        match client_res {
+            Err(err) => {
+                diag.error = Some(err);
+            }
+            Ok(client) => {
+                let t0 = Instant::now();
+                if let Ok(resp) = client.get("https://1.1.1.1/cdn-cgi/trace").send().await
+                    && let Ok(txt) = resp.text().await
+                {
+                    diag.latency_ms = Some(t0.elapsed().as_millis().max(1) as u32);
+                    for line in txt.lines() {
+                        if let Some(colo) = line.strip_prefix("colo=") {
+                            diag.trace_colo = Some(colo.trim().to_string());
+                        }
+                    }
+                }
+
+                diag.exit_ip = fetch_exit_ip_with_client(&client).await;
+
+                let dl_start = Instant::now();
+                if let Ok(mut resp) = client
+                    .get("https://speed.cloudflare.com/__down?bytes=5000000")
+                    .send()
+                    .await
+                {
+                    let mut total_bytes: u64 = 0;
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                    }
+                    let secs = dl_start.elapsed().as_secs_f64().max(0.05);
+                    if total_bytes > 0 {
+                        let mbps = (total_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+                        diag.speed_dl_mbps = Some((mbps * 10.0).round() / 10.0);
+                    }
+                }
+            }
+        }
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.diagnostics_running = false;
+        guard.diagnostics = Some(diag.clone());
+        if let Some(ip) = &diag.exit_ip {
+            guard.exit_ip = Some(ip.clone());
+        }
+        diag
+    }
+
     async fn refresh_exit_ip(&self, mixed_port: u16) {
         let Ok(proxy) = Proxy::all(format!("http://127.0.0.1:{mixed_port}")) else {
             return;
@@ -754,27 +1367,7 @@ impl VpnEngine {
             return;
         };
 
-        if let Ok(resp) = client
-            .get("http://ip-api.com/json/?fields=status,country,countryCode,city,isp,query")
-            .send()
-            .await
-            && let Ok(v) = resp.json::<serde_json::Value>().await
-            && v.get("status").and_then(|s| s.as_str()) == Some("success")
-        {
-            let info = ExitIpInfo {
-                ip: v
-                    .get("query")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                country: v.get("country").and_then(|s| s.as_str()).map(str::to_string),
-                country_code: v
-                    .get("countryCode")
-                    .and_then(|s| s.as_str())
-                    .map(str::to_string),
-                city: v.get("city").and_then(|s| s.as_str()).map(str::to_string),
-                isp: v.get("isp").and_then(|s| s.as_str()).map(str::to_string),
-            };
+        if let Some(info) = fetch_exit_ip_with_client(&client).await {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.vpn_status == VpnStatus::Connected {
                 guard.exit_ip = Some(info);
@@ -815,11 +1408,10 @@ impl VpnEngine {
     }
 
     async fn tick_once(&self) {
-        let (status, clash_port, kill_switch, vpn_mode) = {
+        let (status, clash_port, should_check_subs) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
 
-            // Watchdog on sing-box child
             if let Some(child) = guard.child.as_mut()
                 && let Ok(Some(exit_status)) = child.try_wait()
             {
@@ -837,7 +1429,6 @@ impl VpnEngine {
                     guard.upload_bps = 0;
                     guard.connections.clear();
                     if cfg.kill_switch && cfg.vpn_mode == "system_proxy" {
-                        // Dead-port proxy blocks leaks until user disconnects
                         set_windows_system_proxy(true, Some(9));
                         guard.kill_switch_blocked = true;
                     } else if guard.proxy_applied {
@@ -851,15 +1442,14 @@ impl VpnEngine {
                 }
             }
 
-            (
-                guard.vpn_status,
-                cfg.clash_api_port,
-                cfg.kill_switch,
-                cfg.vpn_mode.clone(),
-            )
+            guard.sub_tick_counter = guard.sub_tick_counter.saturating_add(1);
+            let check_subs = guard.sub_tick_counter.is_multiple_of(60);
+            (guard.vpn_status, cfg.clash_api_port, check_subs)
         };
 
-        let _ = (kill_switch, vpn_mode);
+        if should_check_subs {
+            self.check_due_subscriptions();
+        }
 
         if status != VpnStatus::Connected {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -961,6 +1551,76 @@ impl VpnEngine {
             self.bandwidth.record_delta(down_delta, up_delta);
         }
     }
+
+    fn check_due_subscriptions(&self) {
+        let now = now_unix_secs();
+        let due: Vec<Subscription> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .subscriptions
+                .iter()
+                .filter(|s| {
+                    s.auto_update_hours > 0
+                        && now.saturating_sub(s.updated_at) >= u64::from(s.auto_update_hours) * 3600
+                })
+                .cloned()
+                .collect()
+        };
+        for sub in due {
+            let eng = self.clone();
+            tokio::spawn(async move {
+                let _ = eng
+                    .add_or_refresh_subscription(sub.url, Some(sub.name), Some(sub.id))
+                    .await;
+            });
+        }
+    }
+}
+
+async fn fetch_exit_ip_with_client(client: &reqwest::Client) -> Option<ExitIpInfo> {
+    let resp = client
+        .get("http://ip-api.com/json/?fields=status,country,countryCode,city,isp,query")
+        .send()
+        .await
+        .ok()?;
+    let v = resp.json::<serde_json::Value>().await.ok()?;
+    if v.get("status").and_then(|s| s.as_str()) != Some("success") {
+        return None;
+    }
+    Some(ExitIpInfo {
+        ip: v
+            .get("query")
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        country: v.get("country").and_then(|s| s.as_str()).map(str::to_string),
+        country_code: v
+            .get("countryCode")
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
+        city: v.get("city").and_then(|s| s.as_str()).map(str::to_string),
+        isp: v.get("isp").and_then(|s| s.as_str()).map(str::to_string),
+    })
+}
+
+async fn tcp_ping_batch(servers: &[ServerProfile]) -> HashMap<String, Option<u32>> {
+    let mut handles = Vec::with_capacity(servers.len());
+    for s in servers {
+        let id = s.id.clone();
+        let host = s.host.clone();
+        let port = s.port;
+        handles.push(tokio::spawn(async move {
+            let lat = tcp_ping_ms(&host, port).await;
+            (id, lat)
+        }));
+    }
+    let mut out = HashMap::new();
+    for h in handles {
+        if let Ok((id, lat)) = h.await {
+            out.insert(id, lat);
+        }
+    }
+    out
 }
 
 async fn tcp_ping_ms(host: &str, port: u16) -> Option<u32> {
@@ -970,6 +1630,85 @@ async fn tcp_ping_ms(host: &str, port: u16) -> Option<u32> {
     match res {
         Ok(Ok(_)) => Some(start.elapsed().as_millis().max(1) as u32),
         _ => None,
+    }
+}
+
+pub fn apply_windows_autostart(enable: bool, elevated: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let task_name = "RKN_Nice_Try_VPN_Autostart";
+        let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let run_val = "RKN_Nice_Try_VPN";
+
+        // Always clear previous entries first so mode switches don't leave duplicates
+        let _ = run_hidden_command(
+            &PathBuf::from("schtasks.exe"),
+            &["/Delete", "/TN", task_name, "/F"],
+        );
+        let _ = run_hidden_command(
+            &PathBuf::from("reg.exe"),
+            &["delete", run_key, "/v", run_val, "/f"],
+        );
+
+        if !enable {
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let quoted_exe = format!("\"{}\"", exe.to_string_lossy());
+
+        if elevated {
+            if !is_running_as_admin() {
+                return Err(
+                    "Для автозапуска без окна UAC сначала нажмите «Админ (TUN)» в шапке окна"
+                        .to_string(),
+                );
+            }
+            let out = run_hidden_command(
+                &PathBuf::from("schtasks.exe"),
+                &[
+                    "/Create",
+                    "/TN",
+                    task_name,
+                    "/TR",
+                    &quoted_exe,
+                    "/SC",
+                    "ONLOGON",
+                    "/RL",
+                    "HIGHEST",
+                    "/F",
+                ],
+            )
+            .map_err(|e| format!("schtasks failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+        } else {
+            let out = run_hidden_command(
+                &PathBuf::from("reg.exe"),
+                &[
+                    "add",
+                    run_key,
+                    "/v",
+                    run_val,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &quoted_exe,
+                    "/f",
+                ],
+            )
+            .map_err(|e| format!("reg add failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (enable, elevated);
+        Ok(())
     }
 }
 
@@ -1043,8 +1782,7 @@ pub fn set_windows_system_proxy(enable: bool, port: Option<u16>) {
                 dwbufferlength: u32,
             ) -> i32;
         }
-        // SAFETY: Null handle with `INTERNET_OPTION_SETTINGS_CHANGED` (39) and `INTERNET_OPTION_REFRESH` (37)
-        // broadcasts WinINet proxy updates across desktop apps without pointers or buffers.
+        // SAFETY: Null handle broadcasts `INTERNET_OPTION_SETTINGS_CHANGED` (39) and `INTERNET_OPTION_REFRESH` (37).
         unsafe {
             let _ = InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null(), 0);
             let _ = InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null(), 0);

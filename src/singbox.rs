@@ -1,9 +1,12 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::config::AppConfig;
+use crate::config::{
+    AppConfig, srs_geoip_ru_path, srs_geosite_ads_path, srs_geosite_ru_path,
+};
 use crate::models::{Protocol, ServerProfile};
 
 const AD_BLOCK_SUFFIXES: &[&str] = &[
@@ -64,12 +67,62 @@ const GAMING_DIRECT_PROCESSES: &[&str] = &[
     "Overwatch.exe",
 ];
 
-/// Builds a full `sing-box` v1.12+ / v1.14.8 compatible JSON configuration.
-pub fn build_singbox_config(server: &ServerProfile, cfg: &AppConfig) -> Value {
-    let dns = build_dns(cfg);
+pub fn node_tag(id: &str) -> String {
+    format!("node_{id}")
+}
+
+/// Builds a multi-node `sing-box` v1.14.8 config with `selector`, `urltest`, and local `.srs` rule-sets.
+/// Returns `(config_json, loaded_server_ids)`.
+pub fn build_singbox_config(
+    servers: &[ServerProfile],
+    active_server: &ServerProfile,
+    cfg: &AppConfig,
+) -> (Value, Vec<String>) {
+    let batch = collect_node_batch(servers, Some(active_server), 100);
+    let loaded_ids: Vec<String> = batch.iter().map(|s| s.id.clone()).collect();
+    let node_tags: Vec<String> = batch.iter().map(|s| node_tag(&s.id)).collect();
+
+    let (endpoints, mut node_outbounds) = build_nodes_egress(&batch);
+
+    let mut selector_members = Vec::with_capacity(node_tags.len() + 1);
+    selector_members.push("auto".to_string());
+    selector_members.extend(node_tags.clone());
+
+    let default_tag = if cfg.auto_failover {
+        "auto".to_string()
+    } else {
+        node_tag(&active_server.id)
+    };
+
+    let mut outbounds = vec![
+        json!({
+            "type": "selector",
+            "tag": "proxy",
+            "outbounds": selector_members,
+            "default": default_tag
+        }),
+        json!({
+            "type": "urltest",
+            "tag": "auto",
+            "outbounds": node_tags,
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "3m",
+            "tolerance": 80
+        }),
+    ];
+    outbounds.append(&mut node_outbounds);
+    outbounds.push(json!({
+        "type": "direct",
+        "tag": "direct"
+    }));
+
+    let has_geosite_ru = srs_geosite_ru_path().exists();
+    let has_geoip_ru = srs_geoip_ru_path().exists();
+    let has_geosite_ads = srs_geosite_ads_path().exists();
+
+    let dns = build_dns(cfg, has_geosite_ru);
     let inbounds = build_inbounds(cfg);
-    let (endpoints, outbounds) = build_egress(server);
-    let route = build_route(cfg);
+    let route = build_route(cfg, has_geosite_ru, has_geoip_ru, has_geosite_ads);
 
     let mut root = json!({
         "log": {
@@ -93,10 +146,70 @@ pub fn build_singbox_config(server: &ServerProfile, cfg: &AppConfig) -> Value {
         obj.insert("endpoints".to_string(), Value::Array(endpoints));
     }
 
-    root
+    (root, loaded_ids)
 }
 
-fn build_dns(cfg: &AppConfig) -> Value {
+/// Builds a lightweight inbound-free `sing-box` probe config for true URL-test pinging when disconnected.
+pub fn build_probe_config(servers: &[ServerProfile], clash_port: u16) -> (Value, Vec<String>) {
+    let batch = collect_node_batch(servers, None, 100);
+    let loaded_ids: Vec<String> = batch.iter().map(|s| s.id.clone()).collect();
+    let (endpoints, mut outbounds) = build_nodes_egress(&batch);
+    outbounds.push(json!({
+        "type": "direct",
+        "tag": "direct"
+    }));
+
+    let mut root = json!({
+        "log": { "level": "error" },
+        "dns": {
+            "servers": [{ "type": "local", "tag": "dns_local" }],
+            "final": "dns_local"
+        },
+        "inbounds": [],
+        "outbounds": outbounds,
+        "route": {
+            "default_domain_resolver": "dns_local"
+        },
+        "experimental": {
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{clash_port}")
+            }
+        }
+    });
+
+    if !endpoints.is_empty()
+        && let Some(obj) = root.as_object_mut()
+    {
+        obj.insert("endpoints".to_string(), Value::Array(endpoints));
+    }
+
+    (root, loaded_ids)
+}
+
+fn collect_node_batch(
+    servers: &[ServerProfile],
+    active: Option<&ServerProfile>,
+    limit: usize,
+) -> Vec<ServerProfile> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(a) = active
+        && seen.insert(a.id.clone())
+    {
+        out.push(a.clone());
+    }
+    for s in servers {
+        if out.len() >= limit {
+            break;
+        }
+        if seen.insert(s.id.clone()) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+fn build_dns(cfg: &AppConfig, has_geosite_ru: bool) -> Value {
     let mut remote = json!({
         "type": "https",
         "tag": "dns_remote",
@@ -136,6 +249,12 @@ fn build_dns(cfg: &AppConfig) -> Value {
     });
 
     let mut rules: Vec<Value> = Vec::new();
+    if cfg.routing_profile == "smart_ru" && has_geosite_ru {
+        rules.push(json!({
+            "rule_set": ["geosite-ru"],
+            "server": "dns_local"
+        }));
+    }
     let direct_domains = collect_direct_domain_suffixes(cfg);
     if !direct_domains.is_empty() {
         rules.push(json!({
@@ -182,132 +301,130 @@ fn build_inbounds(cfg: &AppConfig) -> Vec<Value> {
     inbounds
 }
 
-fn build_egress(server: &ServerProfile) -> (Vec<Value>, Vec<Value>) {
+fn build_nodes_egress(servers: &[ServerProfile]) -> (Vec<Value>, Vec<Value>) {
     let mut endpoints = Vec::new();
     let mut outbounds = Vec::new();
 
-    match server.protocol {
-        Protocol::WireGuard => {
-            let wg = server.wireguard.clone().unwrap_or_default();
-            let addrs = if wg.local_addresses.is_empty() {
-                vec!["10.0.0.2/32".to_string()]
-            } else {
-                wg.local_addresses
-            };
-            let mut peer = json!({
-                "address": server.host,
-                "port": server.port,
-                "public_key": wg.peer_public_key,
-                "allowed_ips": ["0.0.0.0/0", "::/0"]
-            });
-            if let Some(psk) = wg.preshared_key.filter(|s| !s.is_empty()) {
-                peer["preshared_key"] = json!(psk);
-            }
-            if let Some(res) = wg.reserved {
-                peer["reserved"] = json!(res);
-            }
-            endpoints.push(json!({
-                "type": "wireguard",
-                "tag": "proxy",
-                "address": addrs,
-                "private_key": wg.private_key,
-                "mtu": wg.mtu.unwrap_or(1420),
-                "peers": [peer]
-            }));
-        }
-        Protocol::Vless => {
-            let mut ob = json!({
-                "type": "vless",
-                "tag": "proxy",
-                "server": server.host,
-                "server_port": server.port,
-                "uuid": server.credential
-            });
-            if let Some(flow) = &server.flow
-                && !flow.is_empty()
-            {
-                ob["flow"] = json!(flow);
-            }
-            attach_tls_and_transport(&mut ob, server, false);
-            outbounds.push(ob);
-        }
-        Protocol::Vmess => {
-            let mut ob = json!({
-                "type": "vmess",
-                "tag": "proxy",
-                "server": server.host,
-                "server_port": server.port,
-                "uuid": server.credential,
-                "security": server.method.clone().unwrap_or_else(|| "auto".to_string()),
-                "alter_id": server.alter_id
-            });
-            attach_tls_and_transport(&mut ob, server, false);
-            outbounds.push(ob);
-        }
-        Protocol::Trojan => {
-            let mut ob = json!({
-                "type": "trojan",
-                "tag": "proxy",
-                "server": server.host,
-                "server_port": server.port,
-                "password": server.credential
-            });
-            attach_tls_and_transport(&mut ob, server, true);
-            outbounds.push(ob);
-        }
-        Protocol::Shadowsocks => {
-            outbounds.push(json!({
-                "type": "shadowsocks",
-                "tag": "proxy",
-                "server": server.host,
-                "server_port": server.port,
-                "method": server.method.clone().unwrap_or_else(|| "aes-256-gcm".to_string()),
-                "password": server.credential
-            }));
-        }
-        Protocol::Hysteria2 => {
-            let mut ob = json!({
-                "type": "hysteria2",
-                "tag": "proxy",
-                "server": server.host,
-                "server_port": server.port,
-                "password": server.credential
-            });
-            if let Some(obfs) = &server.obfs
-                && !obfs.is_empty()
-            {
-                ob["obfs"] = json!({
-                    "type": obfs,
-                    "password": server.obfs_password.clone().unwrap_or_default()
+    for server in servers {
+        let tag = node_tag(&server.id);
+        match server.protocol {
+            Protocol::WireGuard => {
+                let wg = server.wireguard.clone().unwrap_or_default();
+                let addrs = if wg.local_addresses.is_empty() {
+                    vec!["10.0.0.2/32".to_string()]
+                } else {
+                    wg.local_addresses
+                };
+                let mut peer = json!({
+                    "address": server.host,
+                    "port": server.port,
+                    "public_key": wg.peer_public_key,
+                    "allowed_ips": ["0.0.0.0/0", "::/0"]
                 });
+                if let Some(psk) = wg.preshared_key.filter(|s| !s.is_empty()) {
+                    peer["preshared_key"] = json!(psk);
+                }
+                if let Some(res) = wg.reserved {
+                    peer["reserved"] = json!(res);
+                }
+                endpoints.push(json!({
+                    "type": "wireguard",
+                    "tag": tag,
+                    "address": addrs,
+                    "private_key": wg.private_key,
+                    "mtu": wg.mtu.unwrap_or(1420),
+                    "peers": [peer]
+                }));
             }
-            attach_tls_and_transport(&mut ob, server, true);
-            outbounds.push(ob);
-        }
-        Protocol::Tuic => {
-            let (uuid, password) = match server.credential.split_once(':') {
-                Some((u, p)) => (u.to_string(), p.to_string()),
-                None => (server.credential.clone(), String::new()),
-            };
-            let mut ob = json!({
-                "type": "tuic",
-                "tag": "proxy",
-                "server": server.host,
-                "server_port": server.port,
-                "uuid": uuid,
-                "password": password,
-                "congestion_control": server.congestion_control.clone().unwrap_or_else(|| "bbr".to_string()),
-                "udp_relay_mode": server.udp_relay_mode.clone().unwrap_or_else(|| "native".to_string())
-            });
-            attach_tls_and_transport(&mut ob, server, true);
-            outbounds.push(ob);
+            Protocol::Vless => {
+                let mut ob = json!({
+                    "type": "vless",
+                    "tag": tag,
+                    "server": server.host,
+                    "server_port": server.port,
+                    "uuid": server.credential
+                });
+                if let Some(flow) = &server.flow
+                    && !flow.is_empty()
+                {
+                    ob["flow"] = json!(flow);
+                }
+                attach_tls_and_transport(&mut ob, server, false);
+                outbounds.push(ob);
+            }
+            Protocol::Vmess => {
+                let mut ob = json!({
+                    "type": "vmess",
+                    "tag": tag,
+                    "server": server.host,
+                    "server_port": server.port,
+                    "uuid": server.credential,
+                    "security": server.method.clone().unwrap_or_else(|| "auto".to_string()),
+                    "alter_id": server.alter_id
+                });
+                attach_tls_and_transport(&mut ob, server, false);
+                outbounds.push(ob);
+            }
+            Protocol::Trojan => {
+                let mut ob = json!({
+                    "type": "trojan",
+                    "tag": tag,
+                    "server": server.host,
+                    "server_port": server.port,
+                    "password": server.credential
+                });
+                attach_tls_and_transport(&mut ob, server, true);
+                outbounds.push(ob);
+            }
+            Protocol::Shadowsocks => {
+                outbounds.push(json!({
+                    "type": "shadowsocks",
+                    "tag": tag,
+                    "server": server.host,
+                    "server_port": server.port,
+                    "method": server.method.clone().unwrap_or_else(|| "aes-256-gcm".to_string()),
+                    "password": server.credential
+                }));
+            }
+            Protocol::Hysteria2 => {
+                let mut ob = json!({
+                    "type": "hysteria2",
+                    "tag": tag,
+                    "server": server.host,
+                    "server_port": server.port,
+                    "password": server.credential
+                });
+                if let Some(obfs) = &server.obfs
+                    && !obfs.is_empty()
+                {
+                    ob["obfs"] = json!({
+                        "type": obfs,
+                        "password": server.obfs_password.clone().unwrap_or_default()
+                    });
+                }
+                attach_tls_and_transport(&mut ob, server, true);
+                outbounds.push(ob);
+            }
+            Protocol::Tuic => {
+                let (uuid, password) = match server.credential.split_once(':') {
+                    Some((u, p)) => (u.to_string(), p.to_string()),
+                    None => (server.credential.clone(), String::new()),
+                };
+                let mut ob = json!({
+                    "type": "tuic",
+                    "tag": tag,
+                    "server": server.host,
+                    "server_port": server.port,
+                    "uuid": uuid,
+                    "password": password,
+                    "congestion_control": server.congestion_control.clone().unwrap_or_else(|| "bbr".to_string()),
+                    "udp_relay_mode": server.udp_relay_mode.clone().unwrap_or_else(|| "native".to_string())
+                });
+                attach_tls_and_transport(&mut ob, server, true);
+                outbounds.push(ob);
+            }
         }
     }
-
-    outbounds.push(json!({
-        "type": "direct",
-        "tag": "direct"
-    }));
 
     (endpoints, outbounds)
 }
@@ -380,7 +497,7 @@ fn attach_tls_and_transport(ob: &mut Value, server: &ServerProfile, force_tls: b
             }
             ob["transport"] = tr;
         }
-        "httpupgrade" => {
+        "httpupgrade" | "xhttp" | "splithttp" => {
             let mut tr = json!({
                 "type": "httpupgrade",
                 "path": server.transport.path.clone().unwrap_or_else(|| "/".to_string())
@@ -396,7 +513,40 @@ fn attach_tls_and_transport(ob: &mut Value, server: &ServerProfile, force_tls: b
     }
 }
 
-fn build_route(cfg: &AppConfig) -> Value {
+fn build_route(
+    cfg: &AppConfig,
+    has_geosite_ru: bool,
+    has_geoip_ru: bool,
+    has_geosite_ads: bool,
+) -> Value {
+    let mut rule_sets: Vec<Value> = Vec::new();
+    if cfg.routing_profile == "smart_ru" {
+        if has_geosite_ru {
+            rule_sets.push(json!({
+                "tag": "geosite-ru",
+                "type": "local",
+                "format": "binary",
+                "path": srs_geosite_ru_path().to_string_lossy()
+            }));
+        }
+        if has_geoip_ru {
+            rule_sets.push(json!({
+                "tag": "geoip-ru",
+                "type": "local",
+                "format": "binary",
+                "path": srs_geoip_ru_path().to_string_lossy()
+            }));
+        }
+    }
+    if cfg.block_ads && has_geosite_ads {
+        rule_sets.push(json!({
+            "tag": "geosite-ads",
+            "type": "local",
+            "format": "binary",
+            "path": srs_geosite_ads_path().to_string_lossy()
+        }));
+    }
+
     let mut rules: Vec<Value> = vec![
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
@@ -404,6 +554,12 @@ fn build_route(cfg: &AppConfig) -> Value {
     ];
 
     if cfg.block_ads {
+        if has_geosite_ads {
+            rules.push(json!({
+                "rule_set": ["geosite-ads"],
+                "action": "reject"
+            }));
+        }
         rules.push(json!({
             "domain_suffix": AD_BLOCK_SUFFIXES,
             "action": "reject"
@@ -434,13 +590,29 @@ fn build_route(cfg: &AppConfig) -> Value {
         }));
     }
 
-    // Custom proxy domains take precedence over general direct suffixes
+    // Custom proxy domains take precedence over general direct rules
     let proxy_domains = clean_domains(&cfg.custom_proxy_domains);
     if !proxy_domains.is_empty() {
         rules.push(json!({
             "domain_suffix": proxy_domains,
             "outbound": "proxy"
         }));
+    }
+
+    if cfg.routing_profile == "smart_ru" {
+        let mut ru_sets = Vec::new();
+        if has_geosite_ru {
+            ru_sets.push("geosite-ru");
+        }
+        if has_geoip_ru {
+            ru_sets.push("geoip-ru");
+        }
+        if !ru_sets.is_empty() {
+            rules.push(json!({
+                "rule_set": ru_sets,
+                "outbound": "direct"
+            }));
+        }
     }
 
     let direct_domains = collect_direct_domain_suffixes(cfg);
@@ -451,12 +623,18 @@ fn build_route(cfg: &AppConfig) -> Value {
         }));
     }
 
-    json!({
+    let mut route = json!({
         "rules": rules,
         "default_domain_resolver": "dns_local",
         "auto_detect_interface": true,
         "final": "proxy"
-    })
+    });
+    if !rule_sets.is_empty()
+        && let Some(obj) = route.as_object_mut()
+    {
+        obj.insert("rule_set".to_string(), Value::Array(rule_sets));
+    }
+    route
 }
 
 fn collect_direct_domain_suffixes(cfg: &AppConfig) -> Vec<String> {
@@ -484,7 +662,12 @@ fn collect_direct_domain_suffixes(cfg: &AppConfig) -> Vec<String> {
 
 fn clean_domains(raw: &[String]) -> Vec<String> {
     raw.iter()
-        .map(|s| s.trim().trim_start_matches("*.").trim_start_matches('.').to_string())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches("*.")
+                .trim_start_matches('.')
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -527,32 +710,43 @@ mod tests {
             parse_wireguard_conf("[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.66.66.2/32\nMTU = 1420\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = 5.6.7.8:51820\nAllowedIPs = 0.0.0.0/0\n", "WG").unwrap(),
         ];
 
-        let mut modes = vec!["system_proxy", "tun"];
-        for mode in modes.drain(..) {
+        for mode in ["system_proxy", "tun"] {
             let mut cfg = AppConfig::default();
             cfg.vpn_mode = mode.to_string();
             cfg.routing_profile = "smart_ru".to_string();
             cfg.custom_bypass_apps = vec!["steam.exe".to_string()];
             cfg.custom_proxy_domains = vec!["youtube.com".to_string()];
 
-            for (idx, srv) in samples.iter().enumerate() {
-                let sb_json = build_singbox_config(srv, &cfg);
-                let tmp = std::env::temp_dir().join(format!("aether-sb-check-{mode}-{idx}.json"));
-                std::fs::write(&tmp, serde_json::to_string_pretty(&sb_json).unwrap()).unwrap();
-                let out = Command::new(&exe)
-                    .args(["check", "-c", &tmp.to_string_lossy()])
-                    .output()
-                    .unwrap();
-                let _ = std::fs::remove_file(&tmp);
-                assert!(
-                    out.status.success(),
-                    "sing-box check failed for {:?} ({}): {}",
-                    srv.protocol,
-                    mode,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
+            let (sb_json, loaded) = build_singbox_config(&samples, &samples[0], &cfg);
+            assert_eq!(loaded.len(), samples.len());
+            let tmp = std::env::temp_dir().join(format!("aether-sb-multi-{mode}.json"));
+            std::fs::write(&tmp, serde_json::to_string_pretty(&sb_json).unwrap()).unwrap();
+            let out = Command::new(&exe)
+                .args(["check", "-c", &tmp.to_string_lossy()])
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "sing-box check failed for multi-node ({}): {}",
+                mode,
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
+
+        let (probe_json, probe_ids) = build_probe_config(&samples, 29091);
+        assert_eq!(probe_ids.len(), samples.len());
+        let tmp_probe = std::env::temp_dir().join("aether-sb-probe.json");
+        std::fs::write(&tmp_probe, serde_json::to_string_pretty(&probe_json).unwrap()).unwrap();
+        let out = Command::new(&exe)
+            .args(["check", "-c", &tmp_probe.to_string_lossy()])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp_probe);
+        assert!(
+            out.status.success(),
+            "sing-box probe check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
-

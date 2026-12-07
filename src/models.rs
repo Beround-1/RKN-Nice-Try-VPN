@@ -87,6 +87,8 @@ pub struct ServerProfile {
     pub latency_ms: Option<u32>,
     pub last_ping_at: Option<u64>,
     pub raw_uri: Option<String>,
+    pub favorite: bool,
+    pub country_code: Option<String>,
 }
 
 impl Default for ServerProfile {
@@ -116,6 +118,8 @@ impl Default for ServerProfile {
             latency_ms: None,
             last_ping_at: None,
             raw_uri: None,
+            favorite: false,
+            country_code: None,
         }
     }
 }
@@ -211,6 +215,27 @@ pub struct CoreStatus {
     pub installing: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RulesStatus {
+    pub installed: bool,
+    pub geosite_ru: bool,
+    pub geoip_ru: bool,
+    pub geosite_ads: bool,
+    pub updating: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DiagnosticsResult {
+    pub tested_at: u64,
+    pub connected: bool,
+    pub exit_ip: Option<ExitIpInfo>,
+    pub speed_dl_mbps: Option<f64>,
+    pub latency_ms: Option<u32>,
+    pub dns_protect: bool,
+    pub trace_colo: Option<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateBannerInfo {
     pub latest_version: String,
@@ -234,6 +259,9 @@ pub struct StateSnapshot {
     pub active_connections_count: usize,
     pub ping_in_progress: bool,
     pub core: CoreStatus,
+    pub rules: RulesStatus,
+    pub diagnostics: Option<DiagnosticsResult>,
+    pub diagnostics_running: bool,
     pub servers: Vec<ServerProfile>,
     pub subscriptions: Vec<Subscription>,
     pub connections: Vec<ActiveConnection>,

@@ -508,6 +508,30 @@
     if ($("chartStyleSelect")) $("chartStyleSelect").value = cfg.chart_style;
     if ($("chkKillSwitchSide")) $("chkKillSwitchSide").checked = !!cfg.kill_switch;
     if ($("chkAdBlockSide")) $("chkAdBlockSide").checked = !!cfg.block_ads;
+    if ($("chkAutoFailoverHero")) $("chkAutoFailoverHero").checked = !!cfg.auto_failover;
+    if ($("serverSortSelect")) $("serverSortSelect").value = cfg.sort_mode || "default";
+
+    // Update banner
+    const updBtn = $("btnUpdateBanner");
+    if (updBtn) {
+      if (appState.update_available) {
+        updBtn.textContent = `Обновление v${appState.update_available.latest_version}`;
+        updBtn.classList.remove("hidden");
+      } else {
+        updBtn.classList.add("hidden");
+      }
+    }
+
+    // Rules status text
+    const rulesEl = $("rulesStatusText");
+    if (rulesEl && appState.rules) {
+      const r = appState.rules;
+      rulesEl.textContent = r.updating
+        ? "Загрузка .srs баз..."
+        : r.installed
+        ? "Активны: geosite-ru, geoip-ru, geosite-ads"
+        : "Не все базы скачаны (используется базовый список)";
+    }
 
     // Header badges
     const speedTxt = `↓ ${fmtBytes(appState.download_bps, true)} · ↑ ${fmtBytes(appState.upload_bps, true)}`;
@@ -608,6 +632,7 @@
       $("tileDnsProtection").textContent = `DoH DNS: ${cfg.dns_protect ? "Вкл" : "Выкл"} · AdBlock: ${cfg.block_ads ? "Вкл" : "Выкл"} · Kill: ${cfg.kill_switch ? "Вкл" : "Выкл"}`;
     }
 
+    renderDiagnosticsStrip();
     renderQuickServers();
     renderServerList();
     renderSubscriptions();
@@ -622,6 +647,54 @@
     }
   }
 
+  function countryCodeToFlag(cc) {
+    if (!cc || cc.length !== 2) return "🌐";
+    const u = cc.toUpperCase();
+    return String.fromCodePoint(0x1f1e6 + (u.charCodeAt(0) - 65), 0x1f1e6 + (u.charCodeAt(1) - 65));
+  }
+
+  function sortServers(list) {
+    const mode = appState?.config?.sort_mode || "default";
+    return [...list].sort((a, b) => {
+      if (!!a.favorite !== !!b.favorite) return a.favorite ? -1 : 1;
+      if (mode === "ping") {
+        const pa = a.latency_ms ?? 999999;
+        const pb = b.latency_ms ?? 999999;
+        if (pa !== pb) return pa - pb;
+      } else if (mode === "name") {
+        return a.name.localeCompare(b.name);
+      } else if (mode === "protocol") {
+        return a.protocol.localeCompare(b.protocol);
+      }
+      return 0;
+    });
+  }
+
+  function renderDiagnosticsStrip() {
+    const el = $("diagnosticsStrip");
+    if (!el || !appState) return;
+    if (appState.diagnostics_running) {
+      el.classList.remove("hidden");
+      el.innerHTML = `<div class="tile-sub">Выполняется тест скорости и проверка IP / DoH DNS...</div>`;
+      return;
+    }
+    const d = appState.diagnostics;
+    if (!d) {
+      el.classList.add("hidden");
+      return;
+    }
+    el.classList.remove("hidden");
+    const ipTxt = d.exit_ip
+      ? `${d.exit_ip.ip} (${countryCodeToFlag(d.exit_ip.country_code)} ${d.exit_ip.country || ""})`
+      : "—";
+    el.innerHTML = `
+      <div class="diag-metric"><span>Скорость загрузки</span><strong>${d.speed_dl_mbps != null ? `${d.speed_dl_mbps} Мбит/с` : "—"}</strong></div>
+      <div class="diag-metric"><span>Отклик Cloudflare</span><strong>${d.latency_ms != null ? `${d.latency_ms} мс` : "—"}${d.trace_colo ? ` (${escHtml(d.trace_colo)})` : ""}</strong></div>
+      <div class="diag-metric"><span>Внешний IP (${d.connected ? "VPN" : "Прямой"})</span><strong>${escHtml(ipTxt)}</strong></div>
+      <div class="diag-metric"><span>DoH DNS Anti-Leak</span><strong>${d.dns_protect ? "Защищён" : "Локальный DNS"}</strong></div>
+    `;
+  }
+
   function pingBadgeClass(ms) {
     if (ms == null) return "";
     if (ms < 110) return "good";
@@ -633,7 +706,7 @@
     const grid = $("quickServerGrid");
     if (!grid || !appState) return;
     const activeId = appState.active_server?.id;
-    const list = appState.servers.slice(0, 8);
+    const list = sortServers(appState.servers).slice(0, 8);
     if (list.length === 0) {
       grid.innerHTML = `<div class="tile-sub">Пока нет серверов — нажмите «+ Ссылка / QR», «Буфер» или добавьте подписку.</div>`;
       return;
@@ -643,7 +716,7 @@
         (s) => `
       <div class="server-mini-card ${s.id === activeId ? "active" : ""}" data-select-srv="${escHtml(s.id)}">
         <div class="server-left" style="justify-content:space-between;margin-bottom:6px">
-          <span class="proto-badge">${escHtml(s.protocol.toUpperCase())}</span>
+          <span class="proto-badge">${s.favorite ? "★ " : ""}${countryCodeToFlag(s.country_code)} ${escHtml(s.protocol.toUpperCase())}</span>
           <span class="ping-pill ${pingBadgeClass(s.latency_ms)}">${s.latency_ms ? `${s.latency_ms} мс` : "—"}</span>
         </div>
         <div class="server-name">${escHtml(s.name)}</div>
@@ -669,15 +742,17 @@
 
     const activeId = appState.active_server?.id;
     const q = searchQuery.trim().toLowerCase();
-    const filtered = appState.servers.filter((s) => {
-      if (selectedGroup !== "all" && (s.group || "Manual") !== selectedGroup) return false;
-      if (!q) return true;
-      return (
-        s.name.toLowerCase().includes(q) ||
-        s.host.toLowerCase().includes(q) ||
-        s.protocol.toLowerCase().includes(q)
-      );
-    });
+    const filtered = sortServers(
+      appState.servers.filter((s) => {
+        if (selectedGroup !== "all" && (s.group || "Manual") !== selectedGroup) return false;
+        if (!q) return true;
+        return (
+          s.name.toLowerCase().includes(q) ||
+          s.host.toLowerCase().includes(q) ||
+          s.protocol.toLowerCase().includes(q)
+        );
+      })
+    );
 
     if (filtered.length === 0) {
       listEl.innerHTML = `<div class="stat-tile"><div class="tile-sub">Нет серверов, подходящих под фильтр.</div></div>`;
@@ -689,7 +764,8 @@
         (s) => `
       <div class="server-row ${s.id === activeId ? "active" : ""}" data-select-srv="${escHtml(s.id)}">
         <div class="server-left">
-          <span class="proto-badge">${escHtml(s.protocol.toUpperCase())}</span>
+          <button class="fav-btn ${s.favorite ? "active" : ""}" data-fav-srv="${escHtml(s.id)}" title="Избранное">${s.favorite ? "★" : "☆"}</button>
+          <span class="proto-badge">${countryCodeToFlag(s.country_code)} ${escHtml(s.protocol.toUpperCase())}</span>
           <div class="server-meta">
             <div class="server-name">${escHtml(s.name)}</div>
             <div class="server-sub">${escHtml(s.group || "Manual")} · ${escHtml(s.host)}:${s.port}${s.tls?.security === "reality" ? " · Reality" : ""}</div>
@@ -698,6 +774,8 @@
         <div class="server-right">
           <span class="ping-pill ${pingBadgeClass(s.latency_ms)}">${s.latency_ms ? `${s.latency_ms} мс` : "—"}</span>
           <button class="ghost-btn small" data-connect-srv="${escHtml(s.id)}">Подключить</button>
+          <button class="ghost-btn small" data-edit-srv="${escHtml(s.id)}" title="Редактировать">✎</button>
+          <button class="ghost-btn small" data-qr-srv="${escHtml(s.id)}" title="QR-код">QR</button>
           <button class="ghost-btn small" data-json-srv="${escHtml(s.id)}" title="sing-box JSON">JSON</button>
           <button class="ghost-btn small danger-outline" data-del-srv="${escHtml(s.id)}" title="Удалить">✕</button>
         </div>
@@ -753,6 +831,7 @@
     if ($("chkDnsProtect")) $("chkDnsProtect").checked = !!cfg.dns_protect;
     if ($("chkBlockAds")) $("chkBlockAds").checked = !!cfg.block_ads;
     if ($("chkKillSwitch")) $("chkKillSwitch").checked = !!cfg.kill_switch;
+    if ($("chkAutoFailoverRouting")) $("chkAutoFailoverRouting").checked = !!cfg.auto_failover;
     localBypassApps = [...(cfg.custom_bypass_apps || [])];
     localProxyApps = [...(cfg.custom_proxy_apps || [])];
     renderAppTags();
@@ -943,6 +1022,28 @@
     $("btnWinMax")?.addEventListener("click", () => ipc("toggle_maximize"));
     $("btnWinClose")?.addEventListener("click", () => ipc("close"));
     $("btnElevateAdmin")?.addEventListener("click", () => ipc("elevate_admin"));
+    $("btnUpdateBanner")?.addEventListener("click", () => {
+      if (appState?.update_available?.release_url) {
+        api("/api/actions/open-url", "POST", { url: appState.update_available.release_url });
+      }
+    });
+    $("btnDiagnostics")?.addEventListener("click", async () => {
+      if ($("diagnosticsStrip")) {
+        $("diagnosticsStrip").classList.remove("hidden");
+        $("diagnosticsStrip").innerHTML = `<div class="tile-sub">Запуск теста скорости (5 МБ) и проверки утечек IP/DNS...</div>`;
+      }
+      await api("/api/vpn/diagnostics", "POST");
+      await refreshState();
+    });
+    $("chkAutoFailoverHero")?.addEventListener("change", async (e) => {
+      await api("/api/vpn/auto-failover", "POST", { enabled: e.target.checked });
+      await refreshState();
+    });
+    $("serverSortSelect")?.addEventListener("change", (e) => savePatch({ sort_mode: e.target.value }));
+    $("btnUpdateRules")?.addEventListener("click", async () => {
+      await api("/api/vpn/rules/update", "POST");
+      await refreshState();
+    });
 
     // Navigation
     document.querySelectorAll("#mainNav .nav-item").forEach((b) => {
@@ -1010,7 +1111,108 @@
     });
 
     // Click delegation for server cards / rows / subscriptions
+    let editingServerId = null;
+
+    function openServerEditor(srv) {
+      editingServerId = srv ? srv.id : null;
+      $("serverEditTitle").textContent = srv ? `Редактировать: ${srv.name}` : "Создать сервер вручную";
+      $("editSrvProtoWrap")?.classList.toggle("hidden", !!srv);
+      document.querySelectorAll(".manual-only").forEach((el) => el.classList.toggle("hidden", !!srv));
+      $("editSrvName").value = srv ? srv.name : "";
+      $("editSrvGroup").value = srv ? (srv.group || "Manual") : "Manual";
+      $("editSrvProto").value = srv ? srv.protocol : "vless";
+      $("editSrvHost").value = srv ? srv.host : "";
+      $("editSrvPort").value = String(srv ? srv.port : 443);
+      $("editSrvCred").value = srv ? srv.credential : "";
+      $("editSrvSni").value = srv?.tls?.server_name || "";
+      $("editSrvFp").value = srv?.tls?.fingerprint || "chrome";
+      $("editSrvFlow").value = srv?.flow || "";
+      $("editSrvPath").value = srv?.transport?.path || "";
+      $("editSrvPbk").value = srv?.tls?.reality_public_key || "";
+      $("editSrvExtraKey").value = srv?.tls?.reality_short_id || srv?.wireguard?.peer_public_key || "";
+      $("serverEditModal").classList.remove("hidden");
+    }
+
+    $("btnAddManualServer")?.addEventListener("click", () => openServerEditor(null));
+    $("btnSaveServerEdit")?.addEventListener("click", async () => {
+      if (editingServerId) {
+        await api(`/api/vpn/servers/${encodeURIComponent(editingServerId)}`, "PUT", {
+          name: $("editSrvName").value.trim(),
+          group: $("editSrvGroup").value.trim(),
+          host: $("editSrvHost").value.trim(),
+          port: Number($("editSrvPort").value) || 443,
+          credential: $("editSrvCred").value.trim(),
+          sni: $("editSrvSni").value.trim(),
+          fingerprint: $("editSrvFp").value.trim(),
+          flow: $("editSrvFlow").value.trim(),
+        });
+      } else {
+        const proto = $("editSrvProto").value;
+        const extra = $("editSrvExtraKey").value.trim() || null;
+        await api("/api/vpn/servers/manual", "POST", {
+          name: $("editSrvName").value.trim(),
+          group: $("editSrvGroup").value.trim() || "Manual",
+          protocol: proto,
+          host: $("editSrvHost").value.trim(),
+          port: Number($("editSrvPort").value) || 443,
+          credential: $("editSrvCred").value.trim(),
+          sni: $("editSrvSni").value.trim() || null,
+          fingerprint: $("editSrvFp").value.trim() || null,
+          flow: $("editSrvFlow").value.trim() || null,
+          network: $("editSrvPath").value.trim() ? "ws" : "tcp",
+          path: $("editSrvPath").value.trim() || null,
+          pbk: $("editSrvPbk").value.trim() || null,
+          sid: proto === "wireguard" ? null : extra,
+          wg_public_key: proto === "wireguard" ? extra : null,
+        });
+      }
+      $("serverEditModal").classList.add("hidden");
+      await refreshState();
+    });
+
+    $("btnCopyQrUri")?.addEventListener("click", async () => {
+      await api("/api/actions/copy-text", "POST", { text: $("qrExportUri").value });
+      showLocalToast("Ссылка сервера скопирована");
+    });
+
     document.body.addEventListener("click", async (e) => {
+      const favBtn = e.target.closest("[data-fav-srv]");
+      if (favBtn) {
+        e.stopPropagation();
+        await api(`/api/vpn/servers/${encodeURIComponent(favBtn.getAttribute("data-fav-srv"))}/favorite`, "POST");
+        await refreshState();
+        return;
+      }
+      const editBtn = e.target.closest("[data-edit-srv]");
+      if (editBtn) {
+        e.stopPropagation();
+        const id = editBtn.getAttribute("data-edit-srv");
+        const srv = appState?.servers?.find((s) => s.id === id);
+        if (srv) openServerEditor(srv);
+        return;
+      }
+      const qrBtn = e.target.closest("[data-qr-srv]");
+      if (qrBtn) {
+        e.stopPropagation();
+        const id = qrBtn.getAttribute("data-qr-srv");
+        const srv = appState?.servers?.find((s) => s.id === id);
+        const resp = await api(`/api/vpn/servers/${encodeURIComponent(id)}/uri`);
+        if (resp?.ok && resp.uri) {
+          $("qrExportTitle").textContent = srv ? `QR: ${srv.name}` : "QR-код сервера";
+          $("qrExportUri").value = resp.uri;
+          const box = $("qrBox");
+          if (box && typeof qrcode !== "undefined") {
+            const q = qrcode(0, "M");
+            q.addData(resp.uri);
+            q.make();
+            box.innerHTML = q.createSvgTag({ scalable: true, margin: 1 });
+          } else if (box) {
+            box.textContent = "QR библиотека недоступна";
+          }
+          $("qrExportModal").classList.remove("hidden");
+        }
+        return;
+      }
       const delSrv = e.target.closest("[data-del-srv]");
       if (delSrv) {
         e.stopPropagation();
@@ -1118,6 +1320,7 @@
         dns_protect: $("chkDnsProtect").checked,
         block_ads: $("chkBlockAds").checked,
         kill_switch: $("chkKillSwitch").checked,
+        auto_failover: $("chkAutoFailoverRouting").checked,
         custom_bypass_apps: localBypassApps,
         custom_proxy_apps: localProxyApps,
         custom_bypass_domains: splitList($("txtBypassDomains").value),
@@ -1230,6 +1433,8 @@
         $("setDnsRemote").value = cfg.dns_remote;
         $("setTunStack").value = cfg.tun_stack;
         $("setAllowLan").checked = !!cfg.allow_lan;
+        $("setAutostartWindows").checked = !!cfg.autostart_windows;
+        $("setAutostartElevated").checked = !!cfg.autostart_elevated;
       }
       $("settingsModal").classList.remove("hidden");
     });
@@ -1247,6 +1452,8 @@
         dns_remote: $("setDnsRemote").value.trim() || "https://1.1.1.1/dns-query",
         tun_stack: $("setTunStack").value,
         allow_lan: $("setAllowLan").checked,
+        autostart_windows: $("setAutostartWindows").checked,
+        autostart_elevated: $("setAutostartElevated").checked,
       });
       $("settingsModal").classList.add("hidden");
     });
