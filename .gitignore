@@ -1,0 +1,6 @@
+/target
+**/*.log
+*.exe
+*.msi
+dist/
+stage/

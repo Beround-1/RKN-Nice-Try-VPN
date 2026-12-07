@@ -1,0 +1,48 @@
+[package]
+name = "aether-vpn"
+version = "1.0.0"
+edition = "2024"
+description = "RKN, Nice Try VPN — Cosmic Glass Multi-Protocol VPN Client powered by sing-box"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+arboard = "3.7"
+axum = "0.8"
+base64 = "0.23"
+directories = "6.0"
+hex = "0.4"
+raw-window-handle = "0.6"
+reqwest = { version = "0.13", default-features = false, features = ["default-tls", "json", "stream"] }
+rfd = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tao = "0.38"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+window-vibrancy = "0.8"
+wry = "0.58"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

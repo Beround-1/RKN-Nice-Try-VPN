@@ -1,0 +1,555 @@
+use std::sync::{Arc, RwLock};
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+
+use crate::{
+    bandwidth::BandwidthTracker,
+    config::{AppConfig, AppConfigPatch, core_dir},
+    singbox::build_singbox_config,
+    themes,
+    vpn_engine::VpnEngine,
+};
+
+#[derive(Clone)]
+struct ServerState {
+    config: Arc<RwLock<AppConfig>>,
+    engine: VpnEngine,
+    bandwidth: Arc<BandwidthTracker>,
+}
+
+pub async fn start_server(
+    config: Arc<RwLock<AppConfig>>,
+    engine: VpnEngine,
+    bandwidth: Arc<BandwidthTracker>,
+) -> anyhow::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let state = ServerState {
+        config,
+        engine,
+        bandwidth,
+    };
+
+    let app = Router::new()
+        .route("/", get(serve_index))
+        .route("/styles.css", get(serve_styles))
+        .route("/themes.css", get(serve_themes_css))
+        .route("/themes.js", get(serve_themes_js))
+        .route("/app.js", get(serve_app_js))
+        .route("/jsqr.min.js", get(serve_jsqr))
+        .route("/theme-art/{name}", get(serve_theme_art))
+        .route("/api/state", get(get_state))
+        .route("/api/settings", post(update_settings))
+        .route("/api/vpn/connect", post(vpn_connect))
+        .route("/api/vpn/disconnect", post(vpn_disconnect))
+        .route("/api/vpn/fastest", post(vpn_fastest))
+        .route("/api/vpn/ping-all", post(vpn_ping_all))
+        .route("/api/vpn/import-uri", post(vpn_import_uri))
+        .route("/api/vpn/import-clipboard", post(vpn_import_clipboard))
+        .route("/api/vpn/import-file", post(vpn_import_file))
+        .route("/api/vpn/servers/{id}/select", post(select_server))
+        .route("/api/vpn/servers/{id}", delete(delete_server))
+        .route("/api/vpn/servers/{id}/export-config", get(export_server_config))
+        .route("/api/vpn/subscriptions", post(add_subscription))
+        .route("/api/vpn/subscriptions/{id}/refresh", post(refresh_subscription))
+        .route("/api/vpn/subscriptions/{id}", delete(delete_subscription))
+        .route("/api/vpn/core/install", post(install_core))
+        .route("/api/vpn/pick-app-exe", post(pick_app_exe))
+        .route("/api/vpn/logs/clear", post(clear_logs))
+        .route("/api/bandwidth/reset", post(reset_bandwidth))
+        .route("/api/actions/copy-text", post(copy_text))
+        .route("/api/actions/open-core-dir", post(open_core_dir))
+        .with_state(state);
+
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, app).await {
+            tracing::error!(error = %err, "HTTP server terminated");
+        }
+    });
+
+    Ok(port)
+}
+
+#[derive(Serialize)]
+struct ActionResp {
+    ok: bool,
+    message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visuals_changed: Option<bool>,
+}
+
+impl ActionResp {
+    fn ok_msg(msg: impl Into<String>) -> (StatusCode, Json<Self>) {
+        (
+            StatusCode::OK,
+            Json(Self {
+                ok: true,
+                message: Some(msg.into()),
+                imported: None,
+                visuals_changed: None,
+            }),
+        )
+    }
+
+    fn err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Self>) {
+        (
+            code,
+            Json(Self {
+                ok: false,
+                message: Some(msg.into()),
+                imported: None,
+                visuals_changed: None,
+            }),
+        )
+    }
+}
+
+async fn serve_index() -> Html<&'static str> {
+    Html(include_str!("../ui/index.html"))
+}
+
+async fn serve_styles() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/css; charset=utf-8"),
+        )],
+        include_str!("../ui/styles.css"),
+    )
+}
+
+async fn serve_themes_css() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/css; charset=utf-8"),
+        )],
+        include_str!("../ui/themes.css"),
+    )
+}
+
+async fn serve_themes_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        )],
+        include_str!("../ui/themes.js"),
+    )
+}
+
+async fn serve_app_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        )],
+        include_str!("../ui/app.js"),
+    )
+}
+
+async fn serve_jsqr() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        )],
+        include_str!("../ui/jsqr.min.js"),
+    )
+}
+
+async fn serve_theme_art(Path(name): Path<String>) -> Response {
+    let stem = name.strip_suffix(".webp").unwrap_or(&name);
+    if let Some(theme) = themes::theme(stem)
+        && let Some(bytes) = theme.artwork
+    {
+        return (
+            [(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"))],
+            bytes,
+        )
+            .into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn get_state(State(state): State<ServerState>) -> Json<crate::models::StateSnapshot> {
+    Json(state.engine.snapshot(None))
+}
+
+async fn update_settings(
+    State(state): State<ServerState>,
+    Json(patch): Json<AppConfigPatch>,
+) -> (StatusCode, Json<ActionResp>) {
+    let visuals_changed = {
+        let mut guard = state.config.write().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.apply_patch(patch);
+        if let Err(err) = guard.save() {
+            return ActionResp::err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+        }
+        changed
+    };
+    (
+        StatusCode::OK,
+        Json(ActionResp {
+            ok: true,
+            message: None,
+            imported: None,
+            visuals_changed: Some(visuals_changed),
+        }),
+    )
+}
+
+#[derive(Deserialize, Default)]
+struct ConnectReq {
+    server_id: Option<String>,
+}
+
+async fn vpn_connect(
+    State(state): State<ServerState>,
+    payload: Option<Json<ConnectReq>>,
+) -> (StatusCode, Json<ActionResp>) {
+    let server_id = payload.and_then(|p| p.0.server_id);
+    match state.engine.connect(server_id).await {
+        Ok(()) => ActionResp::ok_msg("Connected"),
+        Err(err) => ActionResp::err(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn vpn_disconnect(State(state): State<ServerState>) -> (StatusCode, Json<ActionResp>) {
+    state.engine.disconnect();
+    ActionResp::ok_msg("Disconnected")
+}
+
+async fn vpn_fastest(State(state): State<ServerState>) -> (StatusCode, Json<ActionResp>) {
+    match state.engine.connect_fastest().await {
+        Ok(()) => ActionResp::ok_msg("Connected to fastest server"),
+        Err(err) => ActionResp::err(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn vpn_ping_all(State(state): State<ServerState>) -> (StatusCode, Json<ActionResp>) {
+    let eng = state.engine.clone();
+    tokio::spawn(async move {
+        eng.ping_all_servers().await;
+    });
+    ActionResp::ok_msg("Ping started")
+}
+
+#[derive(Deserialize)]
+struct ImportUriReq {
+    text: String,
+    group: Option<String>,
+}
+
+async fn vpn_import_uri(
+    State(state): State<ServerState>,
+    Json(req): Json<ImportUriReq>,
+) -> (StatusCode, Json<ActionResp>) {
+    let n = state.engine.import_text(&req.text, req.group.as_deref());
+    if n == 0 {
+        return ActionResp::err(
+            StatusCode::BAD_REQUEST,
+            "No valid vless://, vmess://, trojan://, ss://, hy2://, tuic://, or wireguard:// entries found",
+        );
+    }
+    state
+        .engine
+        .push_toast(format!("Импортировано серверов: {n}"), false);
+    (
+        StatusCode::OK,
+        Json(ActionResp {
+            ok: true,
+            message: Some(format!("Imported {n} server(s)")),
+            imported: Some(n),
+            visuals_changed: None,
+        }),
+    )
+}
+
+async fn vpn_import_clipboard(State(state): State<ServerState>) -> (StatusCode, Json<ActionResp>) {
+    let text_res = tokio::task::spawn_blocking(|| {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        cb.get_text().map_err(|e| e.to_string())
+    })
+    .await;
+
+    let text = match text_res {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => return ActionResp::err(StatusCode::BAD_REQUEST, e),
+        Err(e) => return ActionResp::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let n = state.engine.import_text(&text, None);
+    if n == 0 {
+        state
+            .engine
+            .push_toast("В буфере обмена нет поддерживаемых VPN-ссылок", true);
+        return ActionResp::err(StatusCode::BAD_REQUEST, "Clipboard contains no VPN links");
+    }
+    state
+        .engine
+        .push_toast(format!("Импортировано из буфера: {n}"), false);
+    (
+        StatusCode::OK,
+        Json(ActionResp {
+            ok: true,
+            message: Some(format!("Imported {n} server(s)")),
+            imported: Some(n),
+            visuals_changed: None,
+        }),
+    )
+}
+
+async fn vpn_import_file(State(state): State<ServerState>) -> (StatusCode, Json<ActionResp>) {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Импорт конфигурации VPN")
+            .add_filter("VPN Config / Subscriptions", &["conf", "txt", "sub", "json"])
+            .pick_files()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(paths) = picked else {
+        return ActionResp::ok_msg("Cancelled");
+    };
+
+    let mut total = 0usize;
+    for path in paths {
+        let is_conf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("conf"));
+        if is_conf {
+            if state.engine.import_wireguard_file(path).is_ok() {
+                total += 1;
+            }
+        } else if let Ok(txt) = std::fs::read_to_string(&path) {
+            total += state.engine.import_text(&txt, None);
+        }
+    }
+
+    if total > 0 {
+        state
+            .engine
+            .push_toast(format!("Импортировано серверов: {total}"), false);
+    } else {
+        state
+            .engine
+            .push_toast("Не удалось распознать конфигурации", true);
+    }
+
+    (
+        StatusCode::OK,
+        Json(ActionResp {
+            ok: total > 0,
+            message: Some(format!("Imported {total}")),
+            imported: Some(total),
+            visuals_changed: None,
+        }),
+    )
+}
+
+async fn select_server(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<ActionResp>) {
+    state.engine.select_server(&id);
+    ActionResp::ok_msg("Selected")
+}
+
+async fn delete_server(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<ActionResp>) {
+    state.engine.remove_server(&id);
+    ActionResp::ok_msg("Deleted")
+}
+
+async fn export_server_config(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    let snap = state.engine.snapshot(None);
+    let Some(srv) = snap.servers.into_iter().find(|s| s.id == id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let json_cfg = build_singbox_config(&srv, &cfg);
+    Json(json_cfg).into_response()
+}
+
+#[derive(Deserialize)]
+struct AddSubReq {
+    url: String,
+    name: Option<String>,
+}
+
+async fn add_subscription(
+    State(state): State<ServerState>,
+    Json(req): Json<AddSubReq>,
+) -> (StatusCode, Json<ActionResp>) {
+    match state
+        .engine
+        .add_or_refresh_subscription(req.url, req.name, None)
+        .await
+    {
+        Ok(sub) => {
+            state.engine.push_toast(
+                format!("Подписка «{}»: {} серверов", sub.name, sub.server_count),
+                false,
+            );
+            (
+                StatusCode::OK,
+                Json(ActionResp {
+                    ok: true,
+                    message: Some(format!("Added {}", sub.name)),
+                    imported: Some(sub.server_count),
+                    visuals_changed: None,
+                }),
+            )
+        }
+        Err(err) => {
+            state.engine.push_toast(&err, true);
+            ActionResp::err(StatusCode::BAD_REQUEST, err)
+        }
+    }
+}
+
+async fn refresh_subscription(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<ActionResp>) {
+    let existing = {
+        let snap = state.engine.snapshot(None);
+        snap.subscriptions.into_iter().find(|s| s.id == id)
+    };
+    let Some(sub) = existing else {
+        return ActionResp::err(StatusCode::NOT_FOUND, "Subscription not found");
+    };
+    match state
+        .engine
+        .add_or_refresh_subscription(sub.url, Some(sub.name), Some(sub.id))
+        .await
+    {
+        Ok(updated) => {
+            state.engine.push_toast(
+                format!(
+                    "Подписка «{}» обновлена ({} серверов)",
+                    updated.name, updated.server_count
+                ),
+                false,
+            );
+            ActionResp::ok_msg("Refreshed")
+        }
+        Err(err) => {
+            state.engine.push_toast(&err, true);
+            ActionResp::err(StatusCode::BAD_REQUEST, err)
+        }
+    }
+}
+
+async fn delete_subscription(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<ActionResp>) {
+    state.engine.remove_subscription(&id);
+    ActionResp::ok_msg("Deleted")
+}
+
+async fn install_core(State(state): State<ServerState>) -> (StatusCode, Json<ActionResp>) {
+    match state.engine.install_core().await {
+        Ok(ver) => ActionResp::ok_msg(format!("Installed sing-box {ver}")),
+        Err(err) => ActionResp::err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+#[derive(Serialize)]
+struct PickAppResp {
+    ok: bool,
+    name: Option<String>,
+    path: Option<String>,
+}
+
+async fn pick_app_exe() -> Json<PickAppResp> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Выберите приложение (.exe)")
+            .add_filter("Windows Executable", &["exe"])
+            .pick_file()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(p) = picked {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        return Json(PickAppResp {
+            ok: true,
+            name,
+            path: Some(p.to_string_lossy().into_owned()),
+        });
+    }
+
+    Json(PickAppResp {
+        ok: false,
+        name: None,
+        path: None,
+    })
+}
+
+async fn clear_logs(State(state): State<ServerState>) -> (StatusCode, Json<ActionResp>) {
+    state.engine.clear_logs();
+    ActionResp::ok_msg("Cleared")
+}
+
+async fn reset_bandwidth(State(state): State<ServerState>) -> (StatusCode, Json<ActionResp>) {
+    state.bandwidth.reset();
+    ActionResp::ok_msg("Reset")
+}
+
+#[derive(Deserialize)]
+struct CopyTextReq {
+    text: String,
+}
+
+async fn copy_text(Json(req): Json<CopyTextReq>) -> (StatusCode, Json<ActionResp>) {
+    let res = tokio::task::spawn_blocking(move || {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        cb.set_text(req.text).map_err(|e| e.to_string())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => ActionResp::ok_msg("Copied"),
+        Ok(Err(e)) => ActionResp::err(StatusCode::BAD_REQUEST, e),
+        Err(e) => ActionResp::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn open_core_dir() -> (StatusCode, Json<ActionResp>) {
+    let dir = core_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    ActionResp::ok_msg("Opened")
+}

@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="aether_dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RKN, Nice Try VPN</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/themes.css" />
+</head>
+<body>
+  <div class="resize-edge resize-n" data-dir="North"></div>
+  <div class="resize-edge resize-s" data-dir="South"></div>
+  <div class="resize-edge resize-w" data-dir="West"></div>
+  <div class="resize-edge resize-e" data-dir="East"></div>
+  <div class="resize-corner resize-nw" data-dir="NorthWest"></div>
+  <div class="resize-corner resize-ne" data-dir="NorthEast"></div>
+  <div class="resize-corner resize-sw" data-dir="SouthWest"></div>
+  <div class="resize-corner resize-se" data-dir="SouthEast"></div>
+
+  <div id="appShell" class="app-shell">
+    <canvas id="ambientCanvas" class="ambient-canvas hidden" aria-hidden="true"></canvas>
+
+    <!-- Titlebar -->
+    <header id="titlebar" class="titlebar">
+      <div class="titlebar-left">
+        <div class="brand">
+          <div id="brandEmblem" class="brand-emblem" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M12 2.8L19.2 5.9V11.3C19.2 15.8 16.1 19.6 12 21.2C7.9 19.6 4.8 15.8 4.8 11.3V5.9L12 2.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+              <ellipse cx="12" cy="11.5" rx="9" ry="3.6" transform="rotate(-24 12 11.5)" stroke="currentColor" stroke-opacity="0.65" stroke-width="1.3"/>
+              <circle cx="12" cy="11.5" r="2.1" fill="currentColor"/>
+            </svg>
+          </div>
+          <span class="brand-name">RKN, Nice Try VPN</span>
+        </div>
+
+        <div class="toolbar-actions">
+          <button id="btnOpenImport" class="ghost-btn" data-i18n="add_link_qr">+ Ссылка / QR</button>
+          <button id="btnPasteClipboard" class="ghost-btn" data-i18n="paste_btn">Буфер</button>
+          <button id="btnImportFile" class="ghost-btn" data-i18n="import_file_btn">+ Файл</button>
+        </div>
+      </div>
+
+      <div id="titlebarDrag" class="titlebar-center">
+        <div class="search-wrap">
+          <svg class="search-ico" viewBox="0 0 16 16" fill="none">
+            <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M10.7 10.7L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <input id="searchInput" type="text" data-i18n-placeholder="search_placeholder" placeholder="Поиск серверов, доменов, процессов..." autocomplete="off" />
+        </div>
+      </div>
+
+      <div class="titlebar-right">
+        <button id="btnElevateAdmin" class="admin-pill hidden" title="Перезапустить от имени Администратора для TUN">
+          <span data-i18n="elevate_btn">Админ (TUN)</span>
+        </button>
+        <button id="btnModePill" class="mode-pill" title="Переключить Системный прокси / TUN">
+          <span class="mode-dot"></span>
+          <span id="modePillText">Proxy</span>
+        </button>
+        <button id="headerSpeedBadge" class="header-speed-badge" title="Живая скорость туннеля">↓ 0 Б/с · ↑ 0 Б/с</button>
+        <button id="btnWinMin" class="win-btn" aria-label="Minimize">
+          <svg viewBox="0 0 12 12"><line x1="2.2" y1="6" x2="9.8" y2="6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+        </button>
+        <button id="btnWinMax" class="win-btn" aria-label="Maximize">
+          <svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.35"/></svg>
+        </button>
+        <button id="btnWinClose" class="win-btn win-close" aria-label="Close">
+          <svg viewBox="0 0 12 12"><path d="M2.6 2.6L9.4 9.4M9.4 2.6L2.6 9.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Workspace -->
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="sidebar-group">
+          <div class="sidebar-label" data-i18n="sec_vpn">ТУННЕЛЬ</div>
+          <nav id="mainNav" class="filter-nav">
+            <button class="nav-item active" data-view="tunnel">
+              <span class="nav-left">
+                <svg viewBox="0 0 16 16" fill="none"><path d="M8 1.8L13.5 4.1V8.1C13.5 11.4 11.1 14 8 15C4.9 14 2.5 11.4 2.5 8.1V4.1L8 1.8Z" stroke="currentColor" stroke-width="1.3"/></svg>
+                <span data-i18n="nav_tunnel">Подключение</span>
+              </span>
+              <span id="navVpnBadge" class="nav-count">OFF</span>
+            </button>
+            <button class="nav-item" data-view="servers">
+              <span class="nav-left">
+                <svg viewBox="0 0 16 16" fill="none"><rect x="2.5" y="2.8" width="11" height="4.2" rx="1.2" stroke="currentColor" stroke-width="1.3"/><rect x="2.5" y="9" width="11" height="4.2" rx="1.2" stroke="currentColor" stroke-width="1.3"/></svg>
+                <span data-i18n="nav_servers">Серверы</span>
+              </span>
+              <span id="navServersCount" class="nav-count">0</span>
+            </button>
+            <button class="nav-item" data-view="subscriptions">
+              <span class="nav-left">
+                <svg viewBox="0 0 16 16" fill="none"><path d="M3 4.5H13M3 8H10.5M3 11.5H8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="12.2" cy="11.2" r="2.2" stroke="currentColor" stroke-width="1.2"/></svg>
+                <span data-i18n="nav_subs">Подписки</span>
+              </span>
+              <span id="navSubsCount" class="nav-count">0</span>
+            </button>
+            <button class="nav-item" data-view="routing">
+              <span class="nav-left">
+                <svg viewBox="0 0 16 16" fill="none"><circle cx="3.8" cy="4.2" r="1.7" stroke="currentColor" stroke-width="1.25"/><circle cx="12.2" cy="11.8" r="1.7" stroke="currentColor" stroke-width="1.25"/><path d="M5.5 4.2H9.2C10.9 4.2 12.2 5.5 12.2 7.2V10.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                <span data-i18n="nav_routing">Маршрутизация</span>
+              </span>
+            </button>
+            <button class="nav-item" data-view="connections">
+              <span class="nav-left">
+                <svg viewBox="0 0 16 16" fill="none"><path d="M2.2 8.5H5L6.8 4L9.2 12L11 8.5H13.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span data-i18n="nav_connections">Соединения</span>
+              </span>
+              <span id="navConnsCount" class="nav-count">0</span>
+            </button>
+            <button class="nav-item" data-view="traffic">
+              <span class="nav-left">
+                <svg viewBox="0 0 16 16" fill="none"><path d="M3 13V8.5M6.3 13V5M9.7 13V7M13 13V3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                <span data-i18n="nav_traffic">Трафик</span>
+              </span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="sidebar-group">
+          <div class="sidebar-label" data-i18n="sec_core">СИСТЕМА</div>
+          <div class="engine-status">
+            <span id="coreStatusDot" class="status-dot"></span>
+            <span id="coreStatusText">sing-box проверка...</span>
+          </div>
+          <div id="coreActionRow" class="core-actions hidden">
+            <button id="btnInstallCore" class="nav-action small-btn" data-i18n="install_core">Установить sing-box</button>
+          </div>
+          <div class="quick-toggles">
+            <label class="side-toggle">
+              <input id="chkKillSwitchSide" type="checkbox" />
+              <span data-i18n="kill_switch">Kill Switch</span>
+            </label>
+            <label class="side-toggle">
+              <input id="chkAdBlockSide" type="checkbox" />
+              <span data-i18n="ad_block">Блокировка рекламы</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="sidebar-bottom">
+          <div class="lang-theme-stack">
+            <select id="themeSelect" class="theme-select" title="Тема оформления"></select>
+            <select id="langSelect" class="theme-select" title="Язык">
+              <option value="ru">Русский (RU)</option>
+              <option value="en">English (EN)</option>
+              <option value="fr">Français (FR)</option>
+            </select>
+          </div>
+          <button id="btnSettings" class="nav-action">
+            <svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="2.3" stroke="currentColor" stroke-width="1.3"/><path d="M8 2.2V3.6M8 12.4V13.8M2.2 8H3.6M12.4 8H13.8M3.9 3.9L4.9 4.9M11.1 11.1L12.1 12.1M12.1 3.9L11.1 4.9M4.9 11.1L3.9 12.1" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+            <span data-i18n="nav_settings">Настройки</span>
+          </button>
+          <button id="btnAbout" class="nav-action">
+            <svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3"/><path d="M8 7.2V11M8 5.1V5.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <span data-i18n="nav_about">О программе</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Main Stage -->
+      <main class="main-stage">
+        <section class="table-section">
+          <div id="viewContainer" class="view-scroll">
+            <!-- View: Tunnel Home -->
+            <div id="viewTunnel" class="view-pane">
+              <div class="tunnel-hero-grid">
+                <div class="orb-card">
+                  <button id="powerOrbBtn" class="power-orb" data-state="disconnected" aria-label="Toggle VPN">
+                    <span class="orb-ring ring-outer"></span>
+                    <span class="orb-ring ring-mid"></span>
+                    <span class="orb-ring ring-inner"></span>
+                    <span class="orb-core">
+                      <svg class="orb-power-ico" viewBox="0 0 32 32" fill="none">
+                        <path d="M16 5V15" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+                        <path d="M10.2 8.8A9.5 9.5 0 1 0 21.8 8.8" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+                      </svg>
+                    </span>
+                  </button>
+                  <div class="orb-status-wrap">
+                    <div id="heroStatusTitle" class="hero-status-title">Туннель отключён</div>
+                    <div id="heroStatusSub" class="hero-status-sub">Нажмите на сферу, чтобы защитить соединение</div>
+                    <div class="hero-actions-row">
+                      <button id="btnHeroConnect" class="primary-btn" data-i18n="connect_btn">Подключить</button>
+                      <button id="btnHeroFastest" class="ghost-btn" data-i18n="fastest_btn">Самый быстрый</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="telemetry-cards">
+                  <div class="stat-tile">
+                    <span class="tile-label" data-i18n="active_node_lbl">Активный узел</span>
+                    <div id="tileActiveServer" class="tile-value">Не выбран</div>
+                    <div id="tileActiveProto" class="tile-sub">—</div>
+                  </div>
+                  <div class="stat-tile">
+                    <span class="tile-label" data-i18n="exit_ip_lbl">Внешний IP / Локация</span>
+                    <div id="tileExitIp" class="tile-value">—</div>
+                    <div id="tileExitLocation" class="tile-sub">Определяется после подключения</div>
+                  </div>
+                  <div class="stat-tile">
+                    <span class="tile-label" data-i18n="session_lbl">Сессия и трафик</span>
+                    <div id="tileSessionTime" class="tile-value">00:00:00</div>
+                    <div id="tileSessionBytes" class="tile-sub">↓ 0 Б · ↑ 0 Б</div>
+                  </div>
+                  <div class="stat-tile">
+                    <span class="tile-label" data-i18n="protection_lbl">Режим и защита</span>
+                    <div id="tileModeProfile" class="tile-value">System Proxy · Smart RU</div>
+                    <div id="tileDnsProtection" class="tile-sub">DoH DNS: Активен · AdBlock: Вкл</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="quick-servers-block">
+                <div class="block-header">
+                  <h3 data-i18n="quick_nodes_title">Быстрый выбор сервера</h3>
+                  <div class="block-actions">
+                    <button id="btnQuickPing" class="ghost-btn small" data-i18n="ping_all_btn">Замерить пинг</button>
+                    <button id="btnViewAllServers" class="ghost-btn small" data-i18n="all_servers_btn">Все серверы →</button>
+                  </div>
+                </div>
+                <div id="quickServerGrid" class="quick-server-grid"></div>
+              </div>
+            </div>
+
+            <!-- View: Servers -->
+            <div id="viewServers" class="view-pane hidden">
+              <div class="pane-toolbar">
+                <div id="serverGroupChips" class="chip-row"></div>
+                <div class="pane-actions">
+                  <button id="btnPingAll" class="ghost-btn" data-i18n="ping_all_btn">Пинг всех</button>
+                  <button id="btnConnectFastest" class="primary-btn" data-i18n="fastest_btn">Самый быстрый</button>
+                </div>
+              </div>
+              <div id="serverList" class="server-list"></div>
+            </div>
+
+            <!-- View: Subscriptions -->
+            <div id="viewSubscriptions" class="view-pane hidden">
+              <div class="sub-add-card">
+                <h3 data-i18n="add_sub_title">Добавить подписку по URL</h3>
+                <div class="sub-input-row">
+                  <input id="subNameInput" type="text" class="text-input" placeholder="Название (необязательно)" />
+                  <input id="subUrlInput" type="url" class="text-input flex-1" placeholder="https://example.com/sub/..." />
+                  <button id="btnAddSub" class="primary-btn" data-i18n="add_sub_btn">Добавить и обновить</button>
+                </div>
+              </div>
+              <div id="subscriptionList" class="sub-list"></div>
+            </div>
+
+            <!-- View: Split Tunneling & Routing -->
+            <div id="viewRouting" class="view-pane hidden">
+              <div class="routing-grid">
+                <div class="glass-panel">
+                  <h3 data-i18n="routing_profile_title">Профиль маршрутизации</h3>
+                  <div class="profile-cards">
+                    <button class="profile-card" data-profile="smart_ru">
+                      <strong>Smart RU</strong>
+                      <span>.ru / банки / локальные ресурсы напрямую, всё остальное через VPN</span>
+                    </button>
+                    <button class="profile-card" data-profile="global">
+                      <strong>Глобальный</strong>
+                      <span>Весь интернет-трафик направляется через зашифрованный туннель</span>
+                    </button>
+                    <button class="profile-card" data-profile="gaming">
+                      <strong>Игровой (Low Ping)</strong>
+                      <span>Steam / CS2 / Dota 2 / Epic напрямую для минимального пинга</span>
+                    </button>
+                    <button class="profile-card" data-profile="custom">
+                      <strong>Свои правила</strong>
+                      <span>Только ваши списки доменов и приложений .exe</span>
+                    </button>
+                  </div>
+
+                  <div class="security-switches">
+                    <label class="switch-row">
+                      <div>
+                        <strong>DoH DNS-защита (Anti-Leak)</strong>
+                        <span>Шифровать DNS-запросы через HTTPS-резолвер поверх туннеля</span>
+                      </div>
+                      <input id="chkDnsProtect" type="checkbox" />
+                    </label>
+                    <label class="switch-row">
+                      <div>
+                        <strong>Блокировщик рекламы и трекеров</strong>
+                        <span>Отклонять известные рекламные домены на уровне ядра sing-box</span>
+                      </div>
+                      <input id="chkBlockAds" type="checkbox" />
+                    </label>
+                    <label class="switch-row">
+                      <div>
+                        <strong>Kill Switch</strong>
+                        <span>Блокировать обходную утечку при внезапном обрыве ядра VPN</span>
+                      </div>
+                      <input id="chkKillSwitch" type="checkbox" />
+                    </label>
+                  </div>
+                </div>
+
+                <div class="glass-panel">
+                  <h3 data-i18n="split_apps_title">Раздельное туннелирование по приложениям (.exe) и доменам</h3>
+                  <div class="split-block">
+                    <div class="split-head">
+                      <span>Напрямую (в обход VPN) — процессы</span>
+                      <button id="btnAddBypassApp" class="ghost-btn small">+ Выбрать .exe</button>
+                    </div>
+                    <div id="bypassAppsTags" class="tag-cloud"></div>
+                  </div>
+                  <div class="split-block">
+                    <div class="split-head">
+                      <span>Всегда через VPN — процессы</span>
+                      <button id="btnAddProxyApp" class="ghost-btn small">+ Выбрать .exe</button>
+                    </div>
+                    <div id="proxyAppsTags" class="tag-cloud"></div>
+                  </div>
+                  <div class="split-block">
+                    <div class="split-head">
+                      <span>Домены напрямую (через запятую или с новой строки)</span>
+                    </div>
+                    <textarea id="txtBypassDomains" class="text-area" rows="3" placeholder="example.ru, local.dev"></textarea>
+                  </div>
+                  <div class="split-block">
+                    <div class="split-head">
+                      <span>Домены всегда через VPN</span>
+                    </div>
+                    <textarea id="txtProxyDomains" class="text-area" rows="3" placeholder="youtube.com, openai.com"></textarea>
+                  </div>
+                  <div class="split-footer">
+                    <button id="btnSaveRouting" class="primary-btn" data-i18n="save_routing_btn">Сохранить правила</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- View: Live Connections & Logs -->
+            <div id="viewConnections" class="view-pane hidden">
+              <div class="conn-split">
+                <div class="glass-panel">
+                  <div class="panel-head">
+                    <h3>Активные соединения (<span id="connCountTitle">0</span>)</h3>
+                  </div>
+                  <div class="conn-table-wrap">
+                    <table class="conn-table">
+                      <thead>
+                        <tr>
+                          <th>Процесс</th>
+                          <th>Хост / IP</th>
+                          <th>Маршрут</th>
+                          <th>Трафик</th>
+                        </tr>
+                      </thead>
+                      <tbody id="connTableBody"></tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div class="glass-panel">
+                  <div class="panel-head">
+                    <h3>Журнал ядра sing-box</h3>
+                    <button id="btnClearLogs" class="ghost-btn small">Очистить</button>
+                  </div>
+                  <pre id="logsPre" class="logs-pre"></pre>
+                </div>
+              </div>
+            </div>
+
+            <!-- View: Traffic Ledger -->
+            <div id="viewTraffic" class="view-pane hidden">
+              <div class="traffic-header">
+                <h3>Учёт трафика RKN, Nice Try VPN</h3>
+                <button id="btnResetBandwidth" class="ghost-btn danger-outline">Сбросить статистику</button>
+              </div>
+              <div class="ledger-grid">
+                <div class="ledger-card"><span>Сегодня</span><strong id="bwTodayDown">↓ 0 Б</strong><small id="bwTodayUp">↑ 0 Б</small></div>
+                <div class="ledger-card"><span>7 дней</span><strong id="bwWeekDown">↓ 0 Б</strong><small id="bwWeekUp">↑ 0 Б</small></div>
+                <div class="ledger-card"><span>30 дней</span><strong id="bwMonthDown">↓ 0 Б</strong><small id="bwMonthUp">↑ 0 Б</small></div>
+                <div class="ledger-card accent"><span>За всё время</span><strong id="bwAllDown">↓ 0 Б</strong><small id="bwAllUp">↑ 0 Б</small></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Bottom Collapsible Cosmic Visualizer Deck -->
+        <section id="inspectorDeck" class="inspector-deck">
+          <div class="deck-bar">
+            <div class="deck-tabs">
+              <button id="tabBtnSpeed" class="deck-tab active" data-tab="tabSpeed">Поток и скорость</button>
+              <button id="tabBtnQuick" class="deck-tab" data-tab="tabSummary">Сводка узла</button>
+            </div>
+            <div class="deck-controls">
+              <button id="btnCurveDown" class="curve-pill active-down"><i></i><span>Приём</span></button>
+              <button id="btnCurveUp" class="curve-pill active-up"><i></i><span>Отдача</span></button>
+              <select id="chartStyleSelect" class="deck-select" title="Стиль визуализации">
+                <option value="strings">Струны Эфира</option>
+                <option value="aurora">Аврора</option>
+                <option value="harmonic">Гармоника</option>
+                <option value="spline">Сплайн</option>
+                <option value="bars">Спектр</option>
+              </select>
+              <button id="btnToggleDeck" class="ghost-btn small">▾</button>
+            </div>
+          </div>
+          <div id="deckBody" class="deck-body">
+            <div id="tabSpeed" class="deck-pane">
+              <div class="canvas-box">
+                <canvas id="speedCanvas"></canvas>
+                <div class="canvas-overlay">
+                  <span id="vizSpeedDown">↓ 0 Б/с</span>
+                  <span id="vizSpeedUp">↑ 0 Б/с</span>
+                </div>
+              </div>
+            </div>
+            <div id="tabSummary" class="deck-pane hidden">
+              <div id="nodeSummaryGrid" class="summary-grid"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Drop Overlay -->
+    <div id="dropOverlay" class="drop-overlay hidden">
+      <div class="drop-box">
+        <strong>Отпустите файл конфигурации (.conf / .txt) или QR-код</strong>
+        <span>Импорт серверов WireGuard, VLESS, VMess, Trojan, Hysteria2, TUIC</span>
+      </div>
+    </div>
+
+    <!-- Import / QR Modal -->
+    <div id="importModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>Импорт ссылок, конфигураций и QR-кодов</h3>
+          <button class="modal-close" data-close="importModal">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="qr-dropzone" id="qrDropzone">
+            <span>Перетащите изображение QR-кода сюда, нажмите для выбора файла или вставьте картинку через Ctrl+V</span>
+            <input id="qrFileInput" type="file" accept="image/*" class="hidden" />
+          </div>
+          <input id="importGroupInput" type="text" class="text-input" placeholder="Группа серверов (необязательно)" />
+          <textarea id="importTextArea" class="text-area" rows="5" placeholder="Вставьте ссылки vless://, vmess://, trojan://, ss://, hy2://, tuic://, wireguard:// или содержимое WireGuard .conf"></textarea>
+        </div>
+        <div class="modal-footer">
+          <button id="btnDecodeQrPick" class="ghost-btn">Скан QR-файла</button>
+          <button id="btnSubmitImport" class="primary-btn">Импортировать</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Settings Modal -->
+    <div id="settingsModal" class="modal-backdrop hidden">
+      <div class="modal-card wide">
+        <div class="modal-header">
+          <h3>Настройки RKN, Nice Try VPN</h3>
+          <button class="modal-close" data-close="settingsModal">✕</button>
+        </div>
+        <div class="modal-body settings-grid">
+          <label class="field-item">
+            <span>Эффект стекла DWM (Mica / Acrylic)</span>
+            <input id="setGlassEffect" type="checkbox" />
+          </label>
+          <label class="field-item">
+            <span>Прозрачность стекла (<span id="setGlassVal">82%</span>)</span>
+            <input id="setGlassOpacity" type="range" min="40" max="100" value="82" />
+          </label>
+          <label class="field-item">
+            <span>Палитра градиентов</span>
+            <select id="setProgressPalette" class="field-select">
+              <option value="cosmic">Cosmic (Фиолетово-циановый)</option>
+              <option value="sunset">Sunset</option>
+              <option value="emerald">Emerald</option>
+              <option value="gold">Solar Gold</option>
+              <option value="neon">Neon</option>
+            </select>
+          </label>
+          <label class="field-item">
+            <span>Сворачивать в трей при закрытии</span>
+            <input id="setCloseToTray" type="checkbox" />
+          </label>
+          <label class="field-item">
+            <span>Автоподключение при запуске</span>
+            <input id="setAutoConnect" type="checkbox" />
+          </label>
+          <label class="field-item">
+            <span>Локальный прокси-порт (Mixed HTTP/SOCKS5)</span>
+            <input id="setMixedPort" type="number" class="text-input" min="1024" max="65535" />
+          </label>
+          <label class="field-item">
+            <span>DoH DNS сервер (Remote)</span>
+            <input id="setDnsRemote" type="text" class="text-input" placeholder="https://1.1.1.1/dns-query" />
+          </label>
+          <label class="field-item">
+            <span>Стек TUN</span>
+            <select id="setTunStack" class="field-select">
+              <option value="mixed">Mixed (Рекомендуется)</option>
+              <option value="system">System</option>
+              <option value="gvisor">gVisor</option>
+            </select>
+          </label>
+          <label class="field-item">
+            <span>Разрешить подключения из LAN</span>
+            <input id="setAllowLan" type="checkbox" />
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button id="btnOpenCoreDir" class="ghost-btn">Папка ядра sing-box</button>
+          <button id="btnSaveSettings" class="primary-btn">Применить</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- JSON Config Viewer Modal -->
+    <div id="jsonModal" class="modal-backdrop hidden">
+      <div class="modal-card wide">
+        <div class="modal-header">
+          <h3 id="jsonModalTitle">Конфигурация sing-box</h3>
+          <button class="modal-close" data-close="jsonModal">✕</button>
+        </div>
+        <div class="modal-body">
+          <pre id="jsonModalPre" class="logs-pre tall"></pre>
+        </div>
+        <div class="modal-footer">
+          <button id="btnCopyJson" class="primary-btn">Копировать JSON</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- About Modal -->
+    <div id="aboutModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>О программе RKN, Nice Try VPN</h3>
+          <button class="modal-close" data-close="aboutModal">✕</button>
+        </div>
+        <div class="modal-body about-body">
+          <div class="about-title">RKN, Nice Try VPN <span id="aboutVer">v1.0.0</span></div>
+          <p>Мультипротокольный клиент нового поколения на ядре <strong>sing-box</strong> с дизайном Cosmic Glass: VLESS XTLS-Reality, VMess, Trojan, Shadowsocks, Hysteria2, TUIC и WireGuard.</p>
+          <p>Поддерживает системный прокси и TUN-интерфейс, DoH-защиту DNS, раздельное туннелирование по доменам и приложениям <code>.exe</code>, подписки с квотами и оффлайн-сканер QR-кодов.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Stack -->
+    <div id="toastStack" class="toast-stack"></div>
+  </div>
+
+  <script src="/themes.js"></script>
+  <script src="/jsqr.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

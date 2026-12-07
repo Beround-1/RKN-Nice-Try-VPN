@@ -1,0 +1,396 @@
+/* Shared window and HUD palettes. Artwork is scoped to the transfer table. */
+:root:is(
+  [data-theme="aurora_drift"],
+  [data-theme="copper_circuit"],
+  [data-theme="glacier_glass"],
+  [data-theme="yuki_matsuri"],
+  [data-theme="midnight_respawn"],
+  [data-theme="phantom_district"],
+  [data-theme="orbital_relay"],
+  [data-theme="emberkeep"],
+  [data-theme="foxfire_grove"],
+  [data-theme="sakura_ink"],
+  [data-theme="graphite_studio"],
+  [data-theme="manga_noir"],
+  [data-theme="abyssal_sonar"],
+  [data-theme="night_train"]
+) {
+  color-scheme: var(--theme-scheme, dark);
+  --bg-window: rgb(var(--theme-base) / var(--glass-alpha, 0.82));
+  --bg-sidebar: rgb(var(--theme-side) / var(--glass-side, 0.77));
+  --bg-surface: var(--theme-surface);
+  --bg-row: color-mix(in srgb, var(--theme-surface) 94%, transparent);
+  --bg-row-hover: color-mix(in srgb, var(--theme-surface) 87%, var(--theme-accent));
+  --bg-row-selected: color-mix(in srgb, var(--theme-surface) 78%, var(--theme-accent));
+  --bg-input: color-mix(in srgb, var(--theme-surface) 85%, rgb(var(--theme-base)));
+  --bg-menu: var(--theme-surface);
+  --border-subtle: color-mix(in srgb, var(--theme-accent) 18%, transparent);
+  --border-bright: color-mix(in srgb, var(--theme-accent) 44%, transparent);
+  --text-primary: var(--theme-text);
+  --text-secondary: var(--theme-muted);
+  --accent: var(--theme-accent);
+  --accent-violet: var(--theme-secondary);
+  --success: var(--theme-success);
+  --warning: var(--theme-warning, #ffcf78);
+  --danger: var(--theme-danger, #ff8e9d);
+  --track: color-mix(in srgb, var(--theme-muted) 24%, transparent);
+  --shadow: 0 18px 42px rgb(3 7 16 / 0.26);
+  --deck-glow: radial-gradient(ellipse at 75% 80%, color-mix(in srgb, var(--theme-accent) 10%, var(--theme-surface)), var(--theme-surface) 78%);
+
+  --bg-card: rgb(var(--theme-base) / var(--glass-alpha, 0.86));
+  --bg-island: rgb(var(--theme-base));
+  --border: var(--border-bright);
+  --text: var(--theme-text);
+  --muted: var(--theme-muted);
+  --violet: var(--theme-secondary);
+  --island-text: var(--theme-text);
+  --island-muted: var(--theme-muted);
+  --island-border: var(--border-bright);
+  --island-track: var(--track);
+}
+
+[data-theme="aurora_drift"] {
+  --theme-base: 7 21 36;
+  --theme-side: 9 28 43;
+  --theme-surface: #0c2437;
+  --theme-text: #e9f6fc;
+  --theme-muted: #a5bed2;
+  --theme-accent: #50ddf1;
+  --theme-secondary: #b59cf2;
+  --theme-success: #62ddbb;
+  --theme-art: url("/theme-art/aurora_drift.webp");
+}
+
+[data-theme="copper_circuit"] {
+  --theme-base: 23 20 16;
+  --theme-side: 33 27 22;
+  --theme-surface: #2b221a;
+  --theme-text: #f8e9d6;
+  --theme-muted: #d2bca5;
+  --theme-accent: #ffb26b;
+  --theme-secondary: #9bcdb9;
+  --theme-success: #8bd2b8;
+  --theme-art: url("/theme-art/copper_circuit.webp");
+}
+
+[data-theme="glacier_glass"] {
+  --theme-base: 234 242 251;
+  --theme-side: 239 245 252;
+  --theme-surface: #f8fbff;
+  --theme-text: #172d50;
+  --theme-muted: #415878;
+  --theme-accent: #125bb7;
+  --theme-secondary: #6448ad;
+  --theme-success: #19744e;
+}
+
+[data-theme="yuki_matsuri"] {
+  --theme-base: 20 22 38;
+  --theme-side: 28 30 51;
+  --theme-surface: #292638;
+  --theme-text: #fff3e5;
+  --theme-muted: #d2c1ca;
+  --theme-accent: #f1a2aa;
+  --theme-secondary: #8ccff3;
+  --theme-success: #7bd7b2;
+  --theme-art: url("/theme-art/yuki_matsuri.webp");
+}
+
+[data-theme="midnight_respawn"] {
+  --theme-base: 17 16 42;
+  --theme-side: 25 22 56;
+  --theme-surface: #231e4a;
+  --theme-text: #f3efff;
+  --theme-muted: #c1b9ea;
+  --theme-accent: #62f0b8;
+  --theme-secondary: #ff8da7;
+  --theme-success: #78f5be;
+  --theme-art: url("/theme-art/midnight_respawn.webp");
+}
+
+[data-theme="phantom_district"] {
+  --theme-base: 23 16 29;
+  --theme-side: 33 21 41;
+  --theme-surface: #2a1d32;
+  --theme-text: #f9effb;
+  --theme-muted: #d1bcd9;
+  --theme-accent: #c2ef45;
+  --theme-secondary: #f576c0;
+  --theme-success: #a8e78e;
+  --theme-art: url("/theme-art/phantom_district.webp");
+}
+
+[data-theme="orbital_relay"] {
+  --theme-base: 8 21 32;
+  --theme-side: 12 28 41;
+  --theme-surface: #102435;
+  --theme-text: #eef7fc;
+  --theme-muted: #a9c2d4;
+  --theme-accent: #ffae60;
+  --theme-secondary: #70caf7;
+  --theme-success: #6dd8b8;
+  --theme-art: url("/theme-art/orbital_relay.webp");
+}
+
+[data-theme="emberkeep"] {
+  --theme-base: 24 23 21;
+  --theme-side: 33 30 25;
+  --theme-surface: #2d2720;
+  --theme-text: #f9ead4;
+  --theme-muted: #cab79f;
+  --theme-accent: #ffa77b;
+  --theme-secondary: #d1b49a;
+  --theme-success: #a6ce9d;
+  --theme-art: url("/theme-art/emberkeep.webp");
+}
+
+[data-theme="foxfire_grove"] {
+  --theme-base: 10 30 29;
+  --theme-side: 16 40 39;
+  --theme-surface: #133230;
+  --theme-text: #e9fcf3;
+  --theme-muted: #b1d4c8;
+  --theme-accent: #86e3cb;
+  --theme-secondary: #c5aaf0;
+  --theme-success: #80ddab;
+  --theme-art: url("/theme-art/foxfire_grove.webp");
+}
+
+[data-theme="sakura_ink"] {
+  --theme-base: 248 239 232;
+  --theme-side: 251 243 237;
+  --theme-surface: #fffaf7;
+  --theme-text: #382728;
+  --theme-muted: #674951;
+  --theme-accent: #983654;
+  --theme-secondary: #815b73;
+  --theme-success: #427458;
+  --theme-art: url("/theme-art/sakura_ink.webp");
+}
+
+[data-theme="graphite_studio"] {
+  --theme-base: 27 30 33;
+  --theme-side: 35 40 43;
+  --theme-surface: #2a3033;
+  --theme-text: #edf2ef;
+  --theme-muted: #b5c0c1;
+  --theme-accent: #a7d6b1;
+  --theme-secondary: #a4c3d2;
+  --theme-success: #9ccea8;
+}
+
+[data-theme="manga_noir"] {
+  --theme-base: 248 241 223;
+  --theme-side: 250 243 227;
+  --theme-surface: #fdf7e9;
+  --theme-text: #211c18;
+  --theme-muted: #595048;
+  --theme-accent: #a42518;
+  --theme-secondary: #302922;
+  --theme-success: #236043;
+  --theme-art: url("/theme-art/manga_noir.webp");
+  --theme-art-content: "";
+}
+
+[data-theme="abyssal_sonar"] {
+  --theme-base: 4 17 24;
+  --theme-side: 6 24 31;
+  --theme-surface: #0b222a;
+  --theme-text: #ebf9fc;
+  --theme-muted: #abd0d8;
+  --theme-accent: #55efe9;
+  --theme-secondary: #b5d1e6;
+  --theme-success: #6de3bb;
+  --theme-art: url("/theme-art/abyssal_sonar.webp");
+  --theme-art-content: "";
+}
+
+[data-theme="night_train"] {
+  --theme-base: 26 17 16;
+  --theme-side: 35 21 19;
+  --theme-surface: #32211c;
+  --theme-text: #fff0da;
+  --theme-muted: #ddc1a7;
+  --theme-accent: #ffbb75;
+  --theme-secondary: #a1c8dc;
+  --theme-success: #b7ce93;
+  --theme-art: url("/theme-art/night_train.webp");
+  --theme-art-content: "";
+}
+
+:root:is([data-theme="glacier_glass"], [data-theme="sakura_ink"], [data-theme="manga_noir"]) {
+  --theme-scheme: light;
+  --bg-window: rgb(var(--theme-base) / calc(0.65 + var(--glass-alpha, 0.82) * 0.35));
+  --bg-sidebar: rgb(var(--theme-side) / calc(0.65 + var(--glass-side, 0.77) * 0.35));
+  --theme-warning: #81521b;
+  --theme-danger: #a02645;
+  --theme-button-text: #fff;
+}
+
+[data-theme="glacier_glass"] .app-shell {
+  box-shadow: inset 0 0 15px #afceec80, inset 0 0 2px #9c7cc5;
+}
+
+[data-theme="glacier_glass"] .table-section {
+  background: linear-gradient(145deg, transparent 61%, #f3ffff9c 71%, #c7eafa55 74%, transparent 82%),
+    radial-gradient(ellipse at 92% 94%, #bfdced87, transparent 44%),
+    radial-gradient(ellipse at 98% 82%, #ded0f0a6, transparent 52%);
+}
+
+[data-theme="graphite_studio"] .table-section {
+  background: radial-gradient(ellipse at 110% 110%, #a4b4ba32, transparent 42%);
+}
+
+html[data-theme] .table-section {
+  position: relative;
+  isolation: isolate;
+}
+
+html[data-theme] .table-section::before {
+  content: var(--theme-art-content, none);
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background-image: var(--theme-art);
+  background-position: right bottom;
+  background-repeat: no-repeat;
+  background-size: cover;
+  mask-image: linear-gradient(to bottom, transparent, #000 35%, #000 88%, transparent);
+  pointer-events: none;
+}
+
+:root[data-theme] .empty-card {
+  background: var(--theme-surface, var(--bg-row));
+}
+
+:is([data-theme="glacier_glass"], [data-theme="sakura_ink"], [data-theme="manga_noir"]) .primary-btn {
+  color: var(--theme-button-text);
+}
+
+.curve-pill.active-down {
+  --curve-color: var(--curve-download, #38bdf8);
+}
+
+.curve-pill.active-up {
+  --curve-color: var(--curve-upload, #a78bfa);
+}
+
+html[data-theme] .curve-pill:is(.active-down, .active-up) {
+  border-color: color-mix(in srgb, var(--curve-color) 45%, transparent);
+  background: color-mix(in srgb, var(--curve-color) 13%, transparent);
+}
+
+html[data-theme] .curve-pill.active-down i {
+  background: var(--curve-download, var(--accent));
+}
+
+html[data-theme] .curve-pill.active-up i {
+  background: var(--curve-upload, var(--accent-violet));
+}
+
+[data-theme="midnight_respawn"] .torrent-row,
+[data-theme="midnight_respawn"] .progress-track,
+[data-theme="midnight_respawn"] .progress-fill {
+  border-radius: 2px;
+}
+
+[data-theme="midnight_respawn"] .progress-track {
+  height: 7px;
+}
+
+[data-theme="midnight_respawn"] .progress-fill {
+  mask-image: repeating-linear-gradient(to right, #000 0 7px, transparent 7px 9px);
+}
+
+[data-theme="phantom_district"] .inspector-deck {
+  background-image: repeating-linear-gradient(0deg, transparent 0 4px, #ef3baf0c 4px 5px);
+}
+
+[data-theme="manga_noir"] :is(.torrent-row, .theme-select, .canvas-box) {
+  border-radius: 3px;
+}
+
+[data-theme="manga_noir"] .torrent-row {
+  border-bottom-color: var(--border-subtle);
+}
+
+html[data-theme="manga_noir"] .table-section::before {
+  mask-image: linear-gradient(to bottom, transparent 18%, #000 42%, #000 88%, transparent);
+}
+
+[data-theme="manga_noir"] .torrent-row[data-status="downloading"] .progress-fill {
+  clip-path: polygon(0 23%, 13% 7%, 26% 18%, 57% 0, 83% 16%, 100% 35%, 93% 55%, 99% 68%, 82% 89%, 67% 78%, 26% 100%, 0 83%);
+}
+
+[data-theme="abyssal_sonar"] #tabSpeed .canvas-box {
+  background: radial-gradient(ellipse at 50% 45%, #0b303b, #031118 78%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-theme="night_train"] .table-section::after {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 45% 15% 12% 34%;
+    background: radial-gradient(ellipse at center, #fbc88c50, transparent 55%);
+    pointer-events: none;
+    animation: passing-station-light 18s linear infinite;
+  }
+
+  @keyframes passing-station-light {
+    0%, 15% { opacity: 0; transform: translateX(36%); }
+    29% { opacity: 0.7; }
+    50%, 100% { opacity: 0; transform: translateX(-36%); }
+  }
+}
+
+:is([data-theme="aurora_drift"], [data-theme="copper_circuit"],
+    [data-theme="yuki_matsuri"], [data-theme="midnight_respawn"],
+    [data-theme="phantom_district"], [data-theme="orbital_relay"],
+    [data-theme="emberkeep"], [data-theme="foxfire_grove"], [data-theme="sakura_ink"]) {
+  --theme-art-content: "";
+}
+
+:is([data-theme="aurora_drift"], [data-theme="yuki_matsuri"],
+    [data-theme="copper_circuit"], [data-theme="emberkeep"],
+    [data-theme="orbital_relay"]) .torrent-row[data-status="downloading"] .progress-fill {
+  position: relative;
+}
+
+:is([data-theme="aurora_drift"], [data-theme="yuki_matsuri"],
+    [data-theme="copper_circuit"], [data-theme="emberkeep"],
+    [data-theme="orbital_relay"]) .torrent-row[data-status="downloading"] .progress-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 5px;
+  border-radius: inherit;
+  background: #fff5e1;
+  box-shadow: 0 0 7px var(--accent);
+  opacity: 0.72;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is([data-theme="aurora_drift"], [data-theme="yuki_matsuri"],
+      [data-theme="copper_circuit"], [data-theme="emberkeep"],
+      [data-theme="orbital_relay"]) .torrent-row[data-status="downloading"] .progress-fill::after {
+    animation: active-transfer-glow 2.4s linear infinite alternate;
+  }
+
+  @keyframes active-transfer-glow {
+    from { opacity: 0.42; }
+    to { opacity: 0.88; }
+  }
+}
+
+/* The existing canvas sits behind controls. These effects need to sit over the artwork. */
+:is([data-theme="yuki_matsuri"], [data-theme="midnight_respawn"],
+    [data-theme="foxfire_grove"], [data-theme="sakura_ink"]) .ambient-canvas {
+  z-index: 2;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ambient-canvas {
+    display: none;
+  }
+}
