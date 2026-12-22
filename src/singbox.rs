@@ -71,7 +71,7 @@ pub fn node_tag(id: &str) -> String {
     format!("node_{id}")
 }
 
-/// Builds a multi-node `sing-box` v1.14.8 config with `selector`, `urltest`, and local `.srs` rule-sets.
+/// Builds a multi-node `sing-box` v1.14.8 config with `selector`, and local `.srs` rule-sets.
 /// Returns `(config_json, loaded_server_ids)`.
 pub fn build_singbox_config(
     servers: &[ServerProfile],
@@ -84,32 +84,10 @@ pub fn build_singbox_config(
 
     let (endpoints, mut node_outbounds) = build_nodes_egress(&batch);
 
-    let mut selector_members = Vec::with_capacity(node_tags.len() + 1);
-    selector_members.push("auto".to_string());
-    selector_members.extend(node_tags.clone());
-
-    let default_tag = if cfg.auto_failover {
-        "auto".to_string()
-    } else {
-        node_tag(&active_server.id)
-    };
-
-    let mut outbounds = vec![
-        json!({
-            "type": "selector",
-            "tag": "proxy",
-            "outbounds": selector_members,
-            "default": default_tag
-        }),
-        json!({
-            "type": "urltest",
-            "tag": "auto",
-            "outbounds": node_tags,
-            "url": "https://www.gstatic.com/generate_204",
-            "interval": "3m",
-            "tolerance": 80
-        }),
-    ];
+    let mut outbounds = vec![json!({
+        "type": "selector", "tag":"proxy", "outbounds": node_tags,
+        "default": node_tag(&active_server.id), "interrupt_exist_connections": true
+    })];
     outbounds.append(&mut node_outbounds);
     outbounds.push(json!({
         "type": "direct",
@@ -307,6 +285,11 @@ fn build_nodes_egress(servers: &[ServerProfile]) -> (Vec<Value>, Vec<Value>) {
 
     for server in servers {
         let tag = node_tag(&server.id);
+        if server.transport.network == "xhttp" {
+            // Resolved by xray::prepare before either core starts.
+            outbounds.push(json!({"type":"xray-xhttp","tag":tag}));
+            continue;
+        }
         match server.protocol {
             Protocol::WireGuard => {
                 let wg = server.wireguard.clone().unwrap_or_default();
@@ -497,7 +480,7 @@ fn attach_tls_and_transport(ob: &mut Value, server: &ServerProfile, force_tls: b
             }
             ob["transport"] = tr;
         }
-        "httpupgrade" | "xhttp" | "splithttp" => {
+        "httpupgrade" => {
             let mut tr = json!({
                 "type": "httpupgrade",
                 "path": server.transport.path.clone().unwrap_or_else(|| "/".to_string())
@@ -702,6 +685,7 @@ mod tests {
         assert!(exe.exists(), "sing-box.exe must be installed at {:?}", exe);
 
         let samples = vec![
+            parse_single_uri("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=xhttp&mode=packet-up&alpn=h2#XHTTP").unwrap(),
             parse_single_uri("vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=a1b2&type=tcp#VLESS").unwrap(),
             parse_single_uri("trojan://mypass@tr.example.com:443?sni=tr.example.com#Trojan").unwrap(),
             parse_single_uri("hy2://pass123@hy.example.com:443?obfs=salamander&obfs-password=opw&sni=hy.example.com&insecure=1#HY2").unwrap(),
@@ -717,7 +701,8 @@ mod tests {
             cfg.custom_bypass_apps = vec!["steam.exe".to_string()];
             cfg.custom_proxy_domains = vec!["youtube.com".to_string()];
 
-            let (sb_json, loaded) = build_singbox_config(&samples, &samples[0], &cfg);
+            let (mut sb_json, loaded) = build_singbox_config(&samples, &samples[0], &cfg);
+            let _bridge=crate::xray::prepare(&mut sb_json,&samples).unwrap();
             assert_eq!(loaded.len(), samples.len());
             let tmp = std::env::temp_dir().join(format!("aether-sb-multi-{mode}.json"));
             std::fs::write(&tmp, serde_json::to_string_pretty(&sb_json).unwrap()).unwrap();
@@ -734,7 +719,8 @@ mod tests {
             );
         }
 
-        let (probe_json, probe_ids) = build_probe_config(&samples, 29091);
+        let (mut probe_json, probe_ids) = build_probe_config(&samples, 29091);
+        let _bridge=crate::xray::prepare(&mut probe_json,&samples).unwrap();
         assert_eq!(probe_ids.len(), samples.len());
         let tmp_probe = std::env::temp_dir().join("aether-sb-probe.json");
         std::fs::write(&tmp_probe, serde_json::to_string_pretty(&probe_json).unwrap()).unwrap();

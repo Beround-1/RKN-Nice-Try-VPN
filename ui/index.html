@@ -190,10 +190,10 @@
                       <button id="btnHeroFastest" class="ghost-btn" data-i18n="fastest_btn">Самый быстрый</button>
                     </div>
                     <div class="hero-actions-row" style="margin-top:8px">
-                      <button id="btnDiagnostics" class="ghost-btn small">⚡ Тест скорости и утечек</button>
+                      <button id="btnDiagnostics" class="ghost-btn small">⚡ Диагностика и скорость</button>
                       <label class="side-toggle" style="padding:0 4px">
                         <input id="chkAutoFailoverHero" type="checkbox" />
-                        <span>Авто-Failover</span>
+                        <span>Авторезерв</span>
                       </label>
                     </div>
                   </div>
@@ -317,8 +317,8 @@
                     </label>
                     <label class="switch-row">
                       <div>
-                        <strong>Авто-Failover (резервный узел)</strong>
-                        <span>Мгновенное переключение на живой сервер через urltest при сбое</span>
+                        <strong>Авторезерв (резервный узел)</strong>
+                        <span>После двух неудачных проверок HTTPS. Для VLESS нужен второй профиль с тем же UUID.</span>
                       </div>
                       <input id="chkAutoFailoverRouting" type="checkbox" />
                     </label>
@@ -548,7 +548,7 @@
           </label>
         </div>
         <div class="modal-footer">
-          <button id="btnOpenCoreDir" class="ghost-btn">Папка ядра sing-box</button>
+          <button id="btnOpenCoreDir" class="ghost-btn">Папка ядер</button>
           <button id="btnSaveSettings" class="primary-btn">Применить</button>
         </div>
       </div>
@@ -558,7 +558,7 @@
     <div id="jsonModal" class="modal-backdrop hidden">
       <div class="modal-card wide">
         <div class="modal-header">
-          <h3 id="jsonModalTitle">Конфигурация sing-box</h3>
+          <h3 id="jsonModalTitle">Конфигурация ядра</h3>
           <button class="modal-close" data-close="jsonModal">✕</button>
         </div>
         <div class="modal-body">
@@ -579,7 +579,7 @@
         </div>
         <div class="modal-body about-body">
           <div class="about-title">RKN, Nice Try VPN <span id="aboutVer">v1.0.0</span></div>
-          <p>Мультипротокольный клиент нового поколения на ядре <strong>sing-box</strong> с дизайном Cosmic Glass: VLESS XTLS-Reality, VMess, Trojan, Shadowsocks, Hysteria2, TUIC и WireGuard.</p>
+          <p>Мультипротокольный клиент нового поколения на ядрах <strong>sing-box и Xray</strong> с дизайном Cosmic Glass: VLESS XHTTP TLS, VLESS XTLS-Reality, VMess, Trojan, Shadowsocks, Hysteria2, TUIC и WireGuard.</p>
           <p>Поддерживает системный прокси и TUN-интерфейс, DoH-защиту DNS, раздельное туннелирование по доменам и приложениям <code>.exe</code>, подписки с квотами и оффлайн-сканер QR-кодов.</p>
         </div>
       </div>

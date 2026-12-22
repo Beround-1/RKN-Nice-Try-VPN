@@ -533,7 +533,13 @@ async fn export_server_config(
         return StatusCode::NOT_FOUND.into_response();
     };
     let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let (json_cfg, _) = build_singbox_config(&snap.servers, &srv, &cfg);
+    if srv.transport.network=="xhttp" {
+        return match crate::xray::outbound(&srv){
+            Ok(ob)=>Json(serde_json::json!({"outbounds":[ob]})).into_response(),
+            Err(e)=>(StatusCode::BAD_REQUEST,e).into_response(),
+        }
+    }
+    let (json_cfg, _) = build_singbox_config(std::slice::from_ref(&srv), &srv, &cfg);
     Json(json_cfg).into_response()
 }
 
@@ -688,7 +694,7 @@ async fn copy_text(Json(req): Json<CopyTextReq>) -> (StatusCode, Json<ActionResp
 }
 
 async fn open_core_dir() -> (StatusCode, Json<ActionResp>) {
-    let dir = core_dir();
+    let dir = crate::config::singbox_exe_path().parent().map(|p|p.to_owned()).unwrap_or_else(core_dir);
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(target_os = "windows")]
     {

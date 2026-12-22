@@ -200,6 +200,7 @@ fn parse_vmess(raw: &str) -> Result<ServerProfile, String> {
     }
 
     let transport = TransportSettings {
+        mode: None,
         network: normalize_network(&net),
         host: json_str_field(&v, "host"),
         path: json_str_field(&v, "path"),
@@ -486,6 +487,7 @@ fn build_transport(q: &HashMap<String, String>) -> TransportSettings {
         .map(|s| normalize_network(s))
         .unwrap_or_else(|| "tcp".to_string());
     TransportSettings {
+        mode: non_empty(q.get("mode")),
         network: net,
         host: non_empty(q.get("host")),
         path: non_empty(q.get("path")),
@@ -499,7 +501,8 @@ fn normalize_network(net: &str) -> String {
         "ws" | "websocket" => "ws".to_string(),
         "grpc" => "grpc".to_string(),
         "http" | "h2" | "http2" => "http".to_string(),
-        "httpupgrade" | "xhttp" | "splithttp" => "httpupgrade".to_string(),
+        "xhttp" | "splithttp" => "xhttp".to_string(),
+        "httpupgrade" => "httpupgrade".to_string(),
         _ => "tcp".to_string(),
     }
 }
@@ -769,6 +772,8 @@ pub fn build_share_uri(server: &ServerProfile) -> String {
                 {
                     let mut qp = url.query_pairs_mut();
                     qp.append_pair("type", &server.transport.network);
+                    if let Some(mode) = &server.transport.mode { qp.append_pair("mode", mode); }
+                    if !server.tls.alpn.is_empty() { qp.append_pair("alpn", &server.tls.alpn.join(",")); }
                     qp.append_pair("security", &server.tls.security);
                     if let Some(sni) = &server.tls.server_name {
                         qp.append_pair("sni", sni);
@@ -852,15 +857,17 @@ mod tests {
 
     #[test]
     fn normalizes_xhttp_and_rebuilds_share_uri() {
-        let uri = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=cdn.example.com&type=xhttp&path=%2Fxhttp#%F0%9F%87%A9%F0%9F%87%AA%20Frankfurt";
+        let uri = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=cdn.example.com&type=xhttp&mode=packet-up&alpn=h2&path=%2Fxhttp#%F0%9F%87%A9%F0%9F%87%AA%20Frankfurt";
         let mut p = parse_single_uri(uri).unwrap();
-        assert_eq!(p.transport.network, "httpupgrade");
+        assert_eq!(p.transport.network, "xhttp");
         assert_eq!(p.country_code.as_deref(), Some("DE"));
         p.raw_uri = None;
         let rebuilt = build_share_uri(&p);
         assert!(rebuilt.starts_with("vless://"));
         let p2 = parse_single_uri(&rebuilt).unwrap();
         assert_eq!(p2.host, "example.com");
+        assert_eq!(p2.transport.mode.as_deref(), Some("packet-up"));
+        assert_eq!(p2.tls.alpn, ["h2"]);
         assert_eq!(p2.transport.path.as_deref(), Some("/xhttp"));
     }
 

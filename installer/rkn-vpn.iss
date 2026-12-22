@@ -1,6 +1,6 @@
 #define MyAppName "RKN, Nice Try VPN"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.2.0"
 #endif
 #ifndef OutputDirPath
   #define OutputDirPath "..\dist"
@@ -31,10 +31,10 @@ OutputDir={#OutputDirPath}
 OutputBaseFilename={#OutputName}
 SetupIconFile=aether.ico
 UninstallDisplayIcon={app}\aether.ico
-Compression=lzma2/ultra64
+Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=force
+CloseApplications=yes
 RestartApplications=no
 
 [Languages]
@@ -45,6 +45,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
+Source: "stage\x64\cores\sing-box.exe"; DestDir: "{app}\cores"; Flags: ignoreversion
+Source: "stage\x64\cores\xray.exe"; DestDir: "{app}\cores"; Flags: ignoreversion
+Source: "stage\x64\cores\libcronet.dll"; DestDir: "{app}\cores"; Flags: ignoreversion
+Source: "stage\x64\cores\xray-LICENSE.txt"; DestDir: "{app}\cores"; Flags: ignoreversion
+Source: "stage\x64\cores\sing-box-LICENSE.txt"; DestDir: "{app}\cores"; Flags: ignoreversion
+Source: "stage\x64\cores\Sources.txt"; DestDir: "{app}\cores"; Flags: ignoreversion
 Source: "stage\x64\aether-vpn.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\x64\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "aether.ico"; DestDir: "{app}"; Flags: ignoreversion

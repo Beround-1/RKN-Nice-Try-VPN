@@ -675,7 +675,7 @@
     if (!el || !appState) return;
     if (appState.diagnostics_running) {
       el.classList.remove("hidden");
-      el.innerHTML = `<div class="tile-sub">Выполняется тест скорости и проверка IP / DoH DNS...</div>`;
+      el.innerHTML = `<div class="tile-sub">Проверяем IP, WARP, HTTPS и скорость загрузки…</div>`;
       return;
     }
     const d = appState.diagnostics;
@@ -690,8 +690,9 @@
     el.innerHTML = `
       <div class="diag-metric"><span>Скорость загрузки</span><strong>${d.speed_dl_mbps != null ? `${d.speed_dl_mbps} Мбит/с` : "—"}</strong></div>
       <div class="diag-metric"><span>Отклик Cloudflare</span><strong>${d.latency_ms != null ? `${d.latency_ms} мс` : "—"}${d.trace_colo ? ` (${escHtml(d.trace_colo)})` : ""}</strong></div>
-      <div class="diag-metric"><span>Внешний IP (${d.connected ? "VPN" : "Прямой"})</span><strong>${escHtml(ipTxt)}</strong></div>
-      <div class="diag-metric"><span>DoH DNS Anti-Leak</span><strong>${d.dns_protect ? "Защищён" : "Локальный DNS"}</strong></div>
+      <div class="diag-metric"><span>Внешний IP VPN</span><strong>${escHtml(ipTxt)}</strong></div>
+      <div class="diag-metric"><span>${escHtml(d.transport || "VPN")}</span><strong>WARP ${escHtml(d.warp || "—")}</strong></div>
+      <div class="diag-metric"><span>HTTPS</span><strong>${escHtml(d.error || "Доступен")}</strong></div>
     `;
   }
 
@@ -776,7 +777,7 @@
           <button class="ghost-btn small" data-connect-srv="${escHtml(s.id)}">Подключить</button>
           <button class="ghost-btn small" data-edit-srv="${escHtml(s.id)}" title="Редактировать">✎</button>
           <button class="ghost-btn small" data-qr-srv="${escHtml(s.id)}" title="QR-код">QR</button>
-          <button class="ghost-btn small" data-json-srv="${escHtml(s.id)}" title="sing-box JSON">JSON</button>
+          <button class="ghost-btn small" data-json-srv="${escHtml(s.id)}" title="JSON">JSON</button>
           <button class="ghost-btn small danger-outline" data-del-srv="${escHtml(s.id)}" title="Удалить">✕</button>
         </div>
       </div>`
@@ -1030,7 +1031,7 @@
     $("btnDiagnostics")?.addEventListener("click", async () => {
       if ($("diagnosticsStrip")) {
         $("diagnosticsStrip").classList.remove("hidden");
-        $("diagnosticsStrip").innerHTML = `<div class="tile-sub">Запуск теста скорости (5 МБ) и проверки утечек IP/DNS...</div>`;
+        $("diagnosticsStrip").innerHTML = `<div class="tile-sub">Запуск теста скорости (5 МБ) и проверки IP, WARP и HTTPS...</div>`;
       }
       await api("/api/vpn/diagnostics", "POST");
       await refreshState();

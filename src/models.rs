@@ -45,6 +45,7 @@ pub struct TlsSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct TransportSettings {
+    pub mode: Option<String>,
     pub network: String, // "tcp" | "ws" | "grpc" | "http" | "httpupgrade"
     pub host: Option<String>,
     pub path: Option<String>,
@@ -232,6 +233,8 @@ pub struct DiagnosticsResult {
     pub speed_dl_mbps: Option<f64>,
     pub latency_ms: Option<u32>,
     pub dns_protect: bool,
+    pub warp: Option<String>,
+    pub transport: Option<String>,
     pub trace_colo: Option<String>,
     pub error: Option<String>,
 }

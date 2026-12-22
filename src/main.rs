@@ -13,6 +13,7 @@ mod tray;
 mod updater;
 mod vpn_engine;
 mod window;
+mod xray;
 
 use std::sync::{Arc, RwLock};
 

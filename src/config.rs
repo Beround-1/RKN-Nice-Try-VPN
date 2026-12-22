@@ -64,7 +64,7 @@ impl Default for AppConfig {
             custom_seed_start: "#10b981".to_string(),
             custom_seed_end: "#34d399".to_string(),
             vpn_mode: "system_proxy".to_string(),
-            routing_profile: "smart_ru".to_string(),
+            routing_profile: "global".to_string(),
             mixed_port: 10808,
             clash_api_port: 19090,
             kill_switch: false,
@@ -365,6 +365,8 @@ fn normalize_list(items: Vec<String>) -> Vec<String> {
 }
 
 pub fn app_data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path)=std::env::var_os("VPN_TEST_DATA"){return PathBuf::from(path)}
     if let Some(proj) = ProjectDirs::from("com", "aether", "AetherVPN") {
         return proj.data_local_dir().to_path_buf();
     }
@@ -398,7 +400,18 @@ pub fn srs_geosite_ads_path() -> PathBuf {
     rules_dir().join("geosite-category-ads-all.srs")
 }
 
+pub fn bundled_core(name: &str) -> PathBuf {
+    #[cfg(test)]
+    {
+        let staged=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("installer/stage/x64/cores").join(name);
+        if staged.is_file(){return staged}
+    }
+    std::env::current_exe().expect("application path").with_file_name("cores").join(name)
+}
+
 pub fn singbox_exe_path() -> PathBuf {
+    let bundled = bundled_core("sing-box.exe");
+    if bundled.is_file() { return bundled; }
     core_dir().join(if cfg!(windows) {
         "sing-box.exe"
     } else {
