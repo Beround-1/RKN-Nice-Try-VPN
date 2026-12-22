@@ -43,7 +43,7 @@
       session_lbl: "Сессия и трафик",
       protection_lbl: "Режим и защита",
       quick_nodes_title: "Быстрый выбор сервера",
-      ping_all_btn: "Пинг всех",
+      ping_all_btn: "Проверить HTTPS",
       all_servers_btn: "Все серверы →",
       add_sub_title: "Добавить подписку по URL",
       add_sub_btn: "Добавить и обновить",
@@ -83,7 +83,7 @@
       session_lbl: "Session & Traffic",
       protection_lbl: "Mode & Protection",
       quick_nodes_title: "Quick Server Switch",
-      ping_all_btn: "Ping All",
+      ping_all_btn: "Test HTTPS",
       all_servers_btn: "All Servers →",
       add_sub_title: "Add Subscription URL",
       add_sub_btn: "Add & Sync",
@@ -123,7 +123,7 @@
       session_lbl: "Session & Trafic",
       protection_lbl: "Mode & Protection",
       quick_nodes_title: "Sélection rapide",
-      ping_all_btn: "Ping tous",
+      ping_all_btn: "Tester HTTPS",
       all_servers_btn: "Tous les serveurs →",
       add_sub_title: "Ajouter un abonnement",
       add_sub_btn: "Ajouter",
@@ -1091,7 +1091,7 @@
       const rows = (d?.paths || appState.route_status || []).map(line => {
         const protocol = /^(AnyTLS|XHTTP|REALITY|VLESS)\b/i.exec(line)?.[1] || "VPN";
         const core = /\b(sing-box|Xray|h2|HTTP\/1\.1)\b/i.exec(line)?.[1] || "";
-        const status = /\b\d{1,6} мс/.exec(line)?.[0] || (line.includes("TCP OK") ? "TCP OK" : "нет ответа");
+        const status = /\b\d{1,6} мс(?: \/ (?:\d{1,6} мс|повтор не прошёл))?/.exec(line)?.[0] || (line.includes("TCP OK") ? "TCP OK" : "нет ответа");
         return [protocol, core, status].filter(Boolean).join(" · ");
       });
       const warp = d ? ["on", "plus"].includes(d.warp) : appState.exit_ip?.isp === "Cloudflare WARP";
@@ -1147,13 +1147,22 @@
     };
     $("powerOrbBtn")?.addEventListener("click", toggleConnect);
     $("btnHeroConnect")?.addEventListener("click", toggleConnect);
-    $("btnHeroFastest")?.addEventListener("click", async () => {
-      await api("/api/vpn/fastest", "POST");
-      await refreshState();
-    });
-    $("btnConnectFastest")?.addEventListener("click", async () => {
-      await api("/api/vpn/fastest", "POST");
-      await refreshState();
+    const fastestButtons = [$("btnHeroFastest"), $("btnConnectFastest")].filter(Boolean);
+    async function chooseRoute() {
+      fastestButtons.forEach(b => { b.disabled = true; b.textContent = "Проверка HTTPS…"; });
+      try {
+        const result = await api("/api/vpn/fastest", "POST");
+        if (!result.ok) showLocalToast(result.message || "Нет доступных маршрутов HTTPS", true);
+        await refreshState();
+      } catch {
+        showLocalToast("Не удалось завершить проверку", true);
+      } finally {
+        fastestButtons.forEach(b => { b.disabled = false; b.textContent = t("fastest_btn"); });
+      }
+    }
+    fastestButtons.forEach(b => {
+      b.title = "Во время подключения сравнивает два замера HTTPS. При разнице до 50 мс сохраняет текущий маршрут.";
+      b.addEventListener("click", chooseRoute);
     });
     $("btnQuickPing")?.addEventListener("click", async () => {
       await api("/api/vpn/ping-all", "POST");

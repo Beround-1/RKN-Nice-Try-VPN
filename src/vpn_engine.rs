@@ -108,6 +108,16 @@ fn same_account(a: &ServerProfile, b: &ServerProfile) -> bool {
     }
 }
 
+// A high second sample matters more than a lucky low first sample.
+fn route_score(first: Option<u32>, second: Option<u32>, current: bool) -> Option<u32> {
+    let worst = first?.max(second?);
+    Some(if current {
+        worst.saturating_sub(50)
+    } else {
+        worst
+    })
+}
+
 struct MutableEngine {
     vpn_status: VpnStatus,
     vpn_error: Option<String>,
@@ -834,6 +844,10 @@ impl VpnEngine {
 
     // Probe the pair in parallel at startup. In steady state probe only the active route.
     async fn check_routes(&self, initial: bool) {
+        self.evaluate_routes(initial, false).await;
+    }
+
+    async fn evaluate_routes(&self, initial: bool, optimize: bool) -> bool {
         let _serial = self.route_lock.lock().await;
         let cfg = self
             .config
@@ -843,17 +857,17 @@ impl VpnEngine {
         let (a, mut nodes, pid, needs_exit) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.vpn_status != VpnStatus::Connected {
-                return;
+                return false;
             }
             let Some(a) = g
                 .routes
                 .iter()
                 .find(|s| Some(&s.id) == g.active_server_id.as_ref())
             else {
-                return;
+                return false;
             };
             let mut nodes = vec![a.clone()];
-            if cfg.auto_failover {
+            if cfg.auto_failover || optimize {
                 nodes.extend(
                     g.routes
                         .iter()
@@ -881,20 +895,50 @@ impl VpnEngine {
                 .clash_urltest_batch(port, std::slice::from_ref(&a))
                 .await;
             if tests.get(&a.id).is_some_and(Option::is_some) {
-                return;
+                return false;
             }
             tests.extend(self.clash_urltest_batch(port, &nodes[1..]).await);
             tests
         };
-        let next = nodes
-            .iter()
-            .find(|s| tests.get(&s.id).is_some_and(Option::is_some))
-            .cloned();
+        let latency = |s: &ServerProfile| tests.get(&s.id).copied().flatten();
+        let mut repeat = None;
+        let next = if !optimize && latency(&a).is_some() {
+            Some(a.clone())
+        } else {
+            let candidates: Vec<_> = nodes
+                .iter()
+                .filter(|s| latency(s).is_some())
+                .cloned()
+                .collect();
+            repeat = Some(self.clash_urltest_batch(port, &candidates).await);
+            let second = repeat.as_ref().unwrap();
+            candidates
+                .iter()
+                .filter_map(|s| {
+                    let score = route_score(
+                        latency(s),
+                        second.get(&s.id).copied().flatten(),
+                        s.id == a.id,
+                    )?;
+                    Some((score, s))
+                })
+                .min_by_key(|(score, _)| *score)
+                .map(|(_, s)| s.clone())
+        };
         let mut report = Vec::new();
+        if optimize && next.is_none() {
+            report.push("Ни один маршрут не прошёл две проверки HTTPS подряд".into());
+        }
         if matches!(a.protocol, Protocol::Vless | Protocol::AnyTls) {
             for s in &nodes {
                 let status = match tests.remove(&s.id).flatten() {
-                    Some(ms) => format!("HTTPS {ms} мс"),
+                    Some(ms) => match &repeat {
+                        Some(map) => match map.get(&s.id).copied().flatten() {
+                            Some(n) => format!("HTTPS {ms} мс / {n} мс"),
+                            None => format!("HTTPS {ms} мс / повтор не прошёл"),
+                        },
+                        None => format!("HTTPS {ms} мс"),
+                    },
                     None => "нет ответа HTTPS".into(),
                 };
                 report.push(format!("{} · {status}", crate::xray::label(s)));
@@ -930,24 +974,25 @@ impl VpnEngine {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if current(&g) {
                 g.exit_ip = None;
-                if g.diagnostics.as_ref().is_some_and(|d| d.exit_ip.is_some()) {
+                if optimize || g.diagnostics.as_ref().is_some_and(|d| d.exit_ip.is_some()) {
                     g.diagnostics = None;
                 }
                 g.route_status = report;
             }
-            return;
+            return false;
         }
-        let Some(next) = next else { return };
+        let Some(next) = next else { return false };
         let switching = next.id != a.id;
         if switching {
-            if !self
-                .config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .auto_failover
+            if !optimize
+                && !self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .auto_failover
                 || !current(&self.inner.lock().unwrap_or_else(|e| e.into_inner()))
             {
-                return;
+                return false;
             }
             if !self
                 .local_client
@@ -958,20 +1003,20 @@ impl VpnEngine {
                 .is_ok_and(|r| r.status().is_success())
             {
                 self.push_toast("Не удалось переключить локальный прокси", true);
-                return;
+                return false;
             }
         }
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !current(&g) {
-                return;
+                return false;
             }
             if switching {
                 g.active_server_id = Some(next.id.clone());
                 g.diagnostics = None;
                 g.exit_ip = None;
             }
-            if needs_exit && g.diagnostics.as_ref().is_some_and(|d| d.error.is_some()) {
+            if optimize || needs_exit && g.diagnostics.as_ref().is_some_and(|d| d.error.is_some()) {
                 g.diagnostics = None;
             }
             g.route_status = report;
@@ -982,9 +1027,13 @@ impl VpnEngine {
                 false,
             );
         }
+        if optimize && !switching {
+            self.push_toast("Текущий маршрут остаётся лучшим в пределах 50 мс", false);
+        }
         if switching || needs_exit || initial {
             self.refresh_exit_ip(cfg.mixed_port).await;
         }
+        true
     }
 
     pub async fn ping_all_servers(&self) {
@@ -1009,32 +1058,24 @@ impl VpnEngine {
             return;
         }
 
-        let mut results: HashMap<String, Option<u32>> = HashMap::new();
         let core_exe = singbox_exe_path();
-
-        if connected && !loaded_ids.is_empty() {
-            let (in_loaded, fallback): (Vec<ServerProfile>, Vec<ServerProfile>) = servers
+        let results = if connected {
+            let loaded: Vec<_> = servers
                 .into_iter()
-                .partition(|s| loaded_ids.iter().any(|id| id == &s.id));
-            results.extend(self.clash_urltest_batch(clash_port, &in_loaded).await);
-            results.extend(tcp_ping_batch(&fallback).await);
-        } else if core_exe.exists() {
-            if let Some(probe_res) = self.run_probe_urltest_batch(&core_exe, &servers).await {
-                results.extend(probe_res);
-            } else {
-                results.extend(tcp_ping_batch(&servers).await);
-            }
+                .filter(|s| loaded_ids.contains(&s.id))
+                .collect();
+            self.clash_urltest_batch(clash_port, &loaded).await
         } else {
-            results.extend(tcp_ping_batch(&servers).await);
-        }
+            self.run_probe_urltest_batch(&core_exe, &servers, false)
+                .await
+                .unwrap_or_default()
+        };
 
         let now = now_unix_secs();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for srv in &mut guard.servers {
-            if let Some(lat) = results.get(&srv.id) {
-                srv.latency_ms = *lat;
-                srv.last_ping_at = Some(now);
-            }
+            srv.latency_ms = results.get(&srv.id).copied().flatten();
+            srv.last_ping_at = Some(now);
         }
         guard.ping_in_progress = false;
         save_json_vec(&servers_file_path(), &guard.servers);
@@ -1097,6 +1138,7 @@ impl VpnEngine {
         &self,
         core_exe: &Path,
         servers: &[ServerProfile],
+        confirm: bool,
     ) -> Option<HashMap<String, Option<u32>>> {
         let listener = TcpListener::bind("127.0.0.1:0").ok()?;
         let port = listener.local_addr().ok()?.port();
@@ -1137,12 +1179,19 @@ impl VpnEngine {
 
         let mut results = HashMap::new();
         if ready {
-            let (in_loaded, fallback): (Vec<ServerProfile>, Vec<ServerProfile>) = servers
+            let mut loaded: Vec<_> = servers
                 .iter()
+                .filter(|s| loaded_ids.contains(&s.id))
                 .cloned()
-                .partition(|s| loaded_ids.iter().any(|id| id == &s.id));
-            results.extend(self.clash_urltest_batch(port, &in_loaded).await);
-            results.extend(tcp_ping_batch(&fallback).await);
+                .collect();
+            results = self.clash_urltest_batch(port, &loaded).await;
+            if confirm {
+                loaded.retain(|s| results.get(&s.id).is_some_and(Option::is_some));
+                let second = self.clash_urltest_batch(port, &loaded).await;
+                for (id, ms) in &mut results {
+                    *ms = route_score(*ms, second.get(id).copied().flatten(), false);
+                }
+            }
         }
 
         let _ = child.kill();
@@ -1152,41 +1201,75 @@ impl VpnEngine {
     }
 
     pub async fn connect_fastest(&self) -> Result<(), String> {
-        self.ping_all_servers().await;
-        let selected = self
+        let cfg = self
             .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .selected_server_id
             .clone();
-        let best_id = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let anchor = guard
-                .active_server_id
-                .as_deref()
-                .map(crate::xray::base_id)
-                .or(selected.as_deref())
-                .and_then(|id| guard.servers.iter().find(|n| n.id == id));
-            let paired = anchor.filter(|a| {
-                guard.servers.iter().any(|n| {
-                    n.protocol == Protocol::AnyTls && n.pair_id.is_some() && same_account(a, n)
-                })
-            });
-            guard
+        let connected = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .vpn_status
+            == VpnStatus::Connected;
+        if connected {
+            return if self.evaluate_routes(true, true).await {
+                Ok(())
+            } else {
+                Err("Не удалось подтвердить стабильный маршрут HTTPS".into())
+            };
+        }
+        let candidates = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.ping_in_progress || g.vpn_status != VpnStatus::Disconnected {
+                return Err("Дождитесь завершения проверки".into());
+            }
+            let a = g
                 .servers
                 .iter()
-                .filter(|s| paired.is_none_or(|a| same_account(a, s)))
-                .filter_map(|s| s.latency_ms.map(|ms| (ms, s.id.clone())))
-                .min_by_key(|(ms, _)| *ms)
-                .map(|(_, id)| id)
-                .or_else(|| {
-                    anchor
-                        .or_else(|| guard.servers.first())
-                        .map(|s| s.id.clone())
-                })
+                .find(|s| Some(&s.id) == cfg.selected_server_id.as_ref())
+                .or(g.servers.first())
+                .ok_or("Сначала добавьте сервер")?;
+            let paired = matches!(a.protocol, Protocol::AnyTls | Protocol::Vless);
+            let nodes: Vec<_> = g
+                .servers
+                .iter()
+                .filter(|s| !paired || same_account(a, s))
+                .cloned()
+                .collect();
+            g.ping_in_progress = true;
+            nodes
         };
-        let Some(id) = best_id else {
-            return Err("No servers available".to_string());
+        let result = self
+            .run_probe_urltest_batch(&singbox_exe_path(), &candidates, true)
+            .await
+            .unwrap_or_default();
+        let id = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.ping_in_progress = false;
+            if g.vpn_status != VpnStatus::Disconnected
+                || self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .selected_server_id
+                    != cfg.selected_server_id
+            {
+                return Err("Состояние подключения изменилось".into());
+            }
+            for s in &mut g.servers {
+                if let Some(ms) = result.get(&s.id) {
+                    s.latency_ms = *ms;
+                    s.last_ping_at = Some(now_unix_secs());
+                }
+            }
+            candidates
+                .iter()
+                .filter(|s| g.servers.iter().any(|v| v.id == s.id))
+                .filter_map(|s| Some((result.get(&s.id).copied().flatten()?, s.id.clone())))
+                .min_by_key(|p| p.0)
+                .map(|p| p.1)
+                .ok_or("Нет доступных маршрутов HTTPS")?
         };
         {
             let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
@@ -2079,26 +2162,6 @@ async fn trace(client: &reqwest::Client) -> Option<(ExitIpInfo, Option<String>, 
     ))
 }
 
-async fn tcp_ping_batch(servers: &[ServerProfile]) -> HashMap<String, Option<u32>> {
-    let mut handles = Vec::with_capacity(servers.len());
-    for s in servers {
-        let id = s.id.clone();
-        let host = s.host.clone();
-        let port = s.port;
-        handles.push(tokio::spawn(async move {
-            let lat = tcp_ping_ms(&host, port).await;
-            (id, lat)
-        }));
-    }
-    let mut out = HashMap::new();
-    for h in handles {
-        if let Ok((id, lat)) = h.await {
-            out.insert(id, lat);
-        }
-    }
-    out
-}
-
 // Test only the configured TLS origin. Do not forward the key, path or headers,
 // follow redirects, use third-party diagnostic sites directly, or weaken TLS.
 async fn check_server_https(host: &str, port: u16) -> &'static str {
@@ -2624,6 +2687,16 @@ fn restore_only_owned_proxy_values() {
 
 #[cfg(test)]
 #[test]
+fn score_requires_consistent_https() {
+    assert_eq!(route_score(Some(1), None, false), None);
+    assert_eq!(route_score(None, Some(1), true), None);
+    assert_eq!(route_score(Some(20), Some(380), false), Some(380));
+    assert_eq!(route_score(Some(70), Some(100), true), Some(50));
+    assert_eq!(route_score(Some(1), Some(20), true), Some(0));
+}
+
+#[cfg(test)]
+#[test]
 fn pairing_is_scoped() {
     let mut v = ServerProfile {
         id: "one".into(),
@@ -2674,6 +2747,29 @@ async fn live_triple() {
         Arc::new(BandwidthTracker::load()),
     );
     let test = async {
+        let mut bad = profiles.clone();
+        for n in &mut bad {
+            n.host = "127.0.0.1".into();
+            n.port = free();
+            n.latency_ms = Some(1);
+        }
+        engine.inner.lock().unwrap().servers = bad;
+        if engine.connect_fastest().await.is_ok() || engine.inner.lock().unwrap().child.is_some() {
+            return Err("stale ping");
+        }
+        engine.inner.lock().unwrap().servers = profiles.clone();
+        engine.connect_fastest().await.map_err(|_| "cold start")?;
+        for _ in 0..100 {
+            if engine.inner.lock().unwrap().exit_ip.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if engine.snapshot(None).exit_ip.and_then(|i| i.isp).as_deref() != Some("Cloudflare WARP") {
+            return Err("cold warp");
+        }
+        println!("route stale ping rejected, cold start WARP OK");
+        engine.disconnect();
         for failed in [None, Some(Protocol::AnyTls), Some(Protocol::Vless)] {
             let mut nodes = profiles.clone();
             let mut id = t.id.clone();
@@ -2709,6 +2805,17 @@ async fn live_triple() {
                 return Err("route");
             }
             if failed.is_none() {
+                let pid = engine.inner.lock().unwrap().child.as_ref().map(Child::id);
+                engine.connect_fastest().await.map_err(|_| "fastest")?;
+                let g = engine.snapshot(None);
+                if pid.is_none()
+                    || engine.inner.lock().unwrap().child.as_ref().map(Child::id) != pid
+                    || !g.route_status.iter().any(|s| s.contains(" мс / "))
+                    || g.exit_ip.and_then(|ip| ip.isp).as_deref() != Some("Cloudflare WARP")
+                {
+                    return Err("hot switch");
+                }
+                println!("route double HTTPS and same process OK");
                 let d = engine.run_diagnostics().await;
                 println!(
                     "paths {} success {}",
