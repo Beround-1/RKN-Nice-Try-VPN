@@ -80,6 +80,34 @@ pub struct ManualServerReq {
     pub wg_address: Option<String>,
 }
 
+// Explicit pairing references are selectors, never authentication credentials.
+// An unrelated AnyTLS profile cannot join an automatic VLESS group by name.
+fn same_account(a: &ServerProfile, b: &ServerProfile) -> bool {
+    if a.id == b.id {
+        return true;
+    }
+    if a.credential.is_empty() || b.credential.is_empty() {
+        return false;
+    }
+    match (a.protocol, b.protocol) {
+        (Protocol::Vless, Protocol::Vless) => a.credential == b.credential,
+        (Protocol::AnyTls, Protocol::Vless) | (Protocol::Vless, Protocol::AnyTls) => {
+            let (v, t) = if a.protocol == Protocol::Vless {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let Some(id) = t.pair_id.as_deref() else {
+                return false;
+            };
+            let digest = Sha256::digest(format!("pair-v1:{}", v.credential).as_bytes());
+            id == hex::encode(&digest[..16]) && v.subscription_id == t.subscription_id
+        }
+        (Protocol::AnyTls, _) | (_, Protocol::AnyTls) => false,
+        _ => a.protocol != Protocol::Vless,
+    }
+}
+
 struct MutableEngine {
     vpn_status: VpnStatus,
     vpn_error: Option<String>,
@@ -141,6 +169,16 @@ impl VpnEngine {
                 s.tls = clean.tls;
                 s.flow = clean.flow;
                 s.raw_uri = clean.raw_uri;
+            }
+            // Upgrade links imported before account pairing was introduced.
+            if s.protocol == Protocol::AnyTls
+                && s.pair_id.is_none()
+                && let Some(uri) = &s.raw_uri
+                && let Ok(parsed) = crate::parser::parse_single_uri(uri)
+                && s.host == parsed.host
+                && s.credential == parsed.credential
+            {
+                s.pair_id = parsed.pair_id;
             }
             if s.transport.network == "httpupgrade"
                 && let Some(raw) = &s.raw_uri
@@ -340,7 +378,16 @@ impl VpnEngine {
         let count = imported.len();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for mut srv in imported {
-            if let Some(existing) = guard.servers.iter_mut().find(|s| s.id == srv.id) {
+            if let Some(existing) = guard.servers.iter_mut().find(|s| {
+                s.id == srv.id
+                    || (srv.protocol == Protocol::AnyTls
+                        && s.protocol == Protocol::AnyTls
+                        && s.host == srv.host
+                        && s.port == srv.port
+                        && s.credential == srv.credential
+                        && s.subscription_id == srv.subscription_id)
+            }) {
+                srv.id = existing.id.clone();
                 srv.favorite = existing.favorite;
                 *existing = srv;
             } else {
@@ -810,13 +857,7 @@ impl VpnEngine {
                 nodes.extend(
                     g.routes
                         .iter()
-                        .filter(|s| {
-                            s.id != a.id
-                                && (a.protocol != Protocol::Vless
-                                    || (s.protocol == Protocol::Vless
-                                        && !a.credential.is_empty()
-                                        && a.credential == s.credential))
-                        })
+                        .filter(|s| s.id != a.id && same_account(a, s))
                         .cloned(),
                 );
             }
@@ -850,7 +891,7 @@ impl VpnEngine {
             .find(|s| tests.get(&s.id).is_some_and(Option::is_some))
             .cloned();
         let mut report = Vec::new();
-        if a.protocol == Protocol::Vless {
+        if matches!(a.protocol, Protocol::Vless | Protocol::AnyTls) {
             for s in &nodes {
                 let status = match tests.remove(&s.id).flatten() {
                     Some(ms) => format!("HTTPS {ms} мс"),
@@ -861,7 +902,7 @@ impl VpnEngine {
         }
         if next.is_none() {
             nodes.retain(|s| crate::xray::base_id(&s.id) == s.id);
-            if cfg.vpn_mode != "tun" && a.protocol == Protocol::Vless {
+            if cfg.vpn_mode != "tun" && matches!(a.protocol, Protocol::Vless | Protocol::AnyTls) {
                 let mut jobs = tokio::task::JoinSet::new();
                 if let Some(tls) = nodes
                     .iter()
@@ -1112,15 +1153,37 @@ impl VpnEngine {
 
     pub async fn connect_fastest(&self) -> Result<(), String> {
         self.ping_all_servers().await;
+        let selected = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .selected_server_id
+            .clone();
         let best_id = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let anchor = guard
+                .active_server_id
+                .as_deref()
+                .map(crate::xray::base_id)
+                .or(selected.as_deref())
+                .and_then(|id| guard.servers.iter().find(|n| n.id == id));
+            let paired = anchor.filter(|a| {
+                guard.servers.iter().any(|n| {
+                    n.protocol == Protocol::AnyTls && n.pair_id.is_some() && same_account(a, n)
+                })
+            });
             guard
                 .servers
                 .iter()
+                .filter(|s| paired.is_none_or(|a| same_account(a, s)))
                 .filter_map(|s| s.latency_ms.map(|ms| (ms, s.id.clone())))
                 .min_by_key(|(ms, _)| *ms)
                 .map(|(_, id)| id)
-                .or_else(|| guard.servers.first().map(|s| s.id.clone()))
+                .or_else(|| {
+                    anchor
+                        .or_else(|| guard.servers.first())
+                        .map(|s| s.id.clone())
+                })
         };
         let Some(id) = best_id else {
             return Err("No servers available".to_string());
@@ -1186,7 +1249,16 @@ impl VpnEngine {
         self.stop_child_only();
 
         let mut routes = all_servers.clone();
-        routes.extend(crate::xray::variants(&all_servers, &server));
+        routes.sort_by_key(|s| (!same_account(&server, s), s.protocol != Protocol::AnyTls));
+        let seed = if server.protocol == Protocol::AnyTls {
+            all_servers
+                .iter()
+                .find(|s| s.protocol == Protocol::Vless && same_account(&server, s))
+                .unwrap_or(&server)
+        } else {
+            &server
+        };
+        routes.extend(crate::xray::variants(&all_servers, seed));
         let (mut sb_cfg, mut loaded_ids) = build_singbox_config(&routes, &server, &cfg);
         let xray = match crate::xray::prepare(&mut sb_cfg, &routes).or_else(|err| {
             if routes.len() == all_servers.len() {
@@ -1205,12 +1277,10 @@ impl VpnEngine {
                     .cloned()
                     .collect();
                 if server.transport.network == "xhttp" {
-                    let Some(backup) = native.iter().find(|s| {
-                        cfg.auto_failover
-                            && s.protocol == Protocol::Vless
-                            && s.credential == server.credential
-                            && !s.credential.is_empty()
-                    }) else {
+                    let Some(backup) = native
+                        .iter()
+                        .find(|s| cfg.auto_failover && same_account(&server, s))
+                    else {
                         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         g.vpn_status = VpnStatus::Error;
                         g.vpn_error = Some(error.clone());
@@ -1561,7 +1631,7 @@ impl VpnEngine {
     }
 
     /// Runs live tunnel speedtest and Exit IP / Cloudflare trace leak verification.
-    // Only check loaded profiles belonging to this VLESS account.
+    // Only check loaded profiles belonging to this account.
     async fn diagnose_pair(&self, active: &Option<String>) -> Vec<String> {
         let cfg = self
             .config
@@ -1573,7 +1643,7 @@ impl VpnEngine {
             let Some(a) = g.routes.iter().find(|s| Some(&s.id) == active.as_ref()) else {
                 return vec![];
             };
-            if a.protocol != Protocol::Vless
+            if !matches!(a.protocol, Protocol::Vless | Protocol::AnyTls)
                 || a.credential.is_empty()
                 || g.vpn_status != VpnStatus::Connected
             {
@@ -1581,12 +1651,8 @@ impl VpnEngine {
             }
             g.routes
                 .iter()
-                .filter(|s| {
-                    s.protocol == Protocol::Vless
-                        && s.credential == a.credential
-                        && g.loaded_node_ids.contains(&s.id)
-                })
-                .take(4)
+                .filter(|s| same_account(a, s) && g.loaded_node_ids.contains(&s.id))
+                .take(8)
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -2554,4 +2620,110 @@ fn restore_only_owned_proxy_values() {
     assert!(!path.exists());
     drop(key);
     root.delete_subkey(&keyname).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn pairing_is_scoped() {
+    let mut v = ServerProfile {
+        id: "one".into(),
+        credential: "test".into(),
+        ..Default::default()
+    };
+    let mut t = ServerProfile {
+        id: "two".into(),
+        credential: "other".into(),
+        protocol: Protocol::AnyTls,
+        ..Default::default()
+    };
+    assert!(!same_account(&v, &t));
+    t.pair_id = Some(hex::encode(&Sha256::digest(b"pair-v1:test")[..16]));
+    assert!(same_account(&v, &t) && same_account(&t, &v));
+    v.credential = "other user".into();
+    assert!(!same_account(&v, &t) && !same_account(&t, &v));
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Reads VLESS pair and AnyTLS from stdin, uses private loopback ports"]
+async fn live_triple() {
+    assert!(std::env::var_os("VPN_TEST_DATA").is_some());
+    let input = std::io::read_to_string(std::io::stdin()).unwrap();
+    let profiles = parse_import_text(&input, None, None);
+    assert_eq!(profiles.len(), 3);
+    let t = profiles
+        .iter()
+        .find(|s| s.protocol == Protocol::AnyTls)
+        .unwrap();
+    assert!(profiles.iter().all(|s| same_account(s, t)));
+    let free = || {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let cfg = AppConfig {
+        vpn_mode: "manual".into(),
+        mixed_port: free(),
+        clash_api_port: free(),
+        ..Default::default()
+    };
+    let engine = VpnEngine::new(
+        Arc::new(RwLock::new(cfg)),
+        Arc::new(BandwidthTracker::load()),
+    );
+    let test = async {
+        for failed in [None, Some(Protocol::AnyTls), Some(Protocol::Vless)] {
+            let mut nodes = profiles.clone();
+            let mut id = t.id.clone();
+            for n in &mut nodes {
+                if Some(n.protocol) == failed {
+                    n.host = "127.0.0.1".into();
+                    n.port = free();
+                    id = n.id.clone();
+                }
+            }
+            engine.inner.lock().unwrap().servers = nodes;
+            engine.connect(Some(id)).await.map_err(|_| "launch")?;
+            for _ in 0..100 {
+                if engine.inner.lock().unwrap().exit_ip.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let snap = engine.snapshot(None);
+            let chosen = snap.active_server.map(|s| s.protocol).ok_or("active")?;
+            let warp = snap
+                .exit_ip
+                .is_some_and(|ip| ip.isp.as_deref() == Some("Cloudflare WARP"));
+            println!("route failed={failed:?} selected={chosen:?} warp={warp}");
+            if !warp
+                || chosen
+                    != if failed == Some(Protocol::AnyTls) {
+                        Protocol::Vless
+                    } else {
+                        Protocol::AnyTls
+                    }
+            {
+                return Err("route");
+            }
+            if failed.is_none() {
+                let d = engine.run_diagnostics().await;
+                println!(
+                    "paths {} success {}",
+                    d.paths.len(),
+                    d.paths.iter().filter(|p| p.contains(" мс")).count()
+                );
+                if d.paths.len() != 5 || !d.paths.iter().all(|p| p.contains(" мс")) {
+                    return Err("probes");
+                }
+            }
+            engine.disconnect();
+        }
+        Ok::<_, &str>(())
+    }
+    .await;
+    engine.shutdown();
+    assert_eq!(test, Ok(()));
 }

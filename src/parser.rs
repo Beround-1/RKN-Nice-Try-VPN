@@ -84,7 +84,7 @@ pub fn parse_single_uri(raw: &str) -> Result<ServerProfile, String> {
     let line = raw.trim();
     let lower = line.to_ascii_lowercase();
     let cleaned;
-    let line=if lower.starts_with("vless://") {
+    let line=if lower.starts_with("vless://") || lower.starts_with("anytls://") {
         cleaned=line.replace("&amp;", "&").replace(['\u{200b}','\u{feff}'],"");
         cleaned.as_str()
     }else{line};
@@ -98,9 +98,11 @@ pub fn parse_single_uri(raw: &str) -> Result<ServerProfile, String> {
         let credential=decode_percent(url.username());
         if credential.is_empty() || url.password().is_some(){return Err("Use a URL-encoded AnyTLS password".into())}
         let port=url.port().unwrap_or(443);
-        let mut tls=build_tls(&query_map(&url),"tls",&host);
+        let params=query_map(&url);
+        let pair_id=params.get("pair").filter(|id|id.len()==32 && id.bytes().all(|c|c.is_ascii_hexdigit())).cloned();
+        let mut tls=build_tls(&params,"tls",&host);
         tls.insecure=false;
-        ServerProfile{protocol:Protocol::AnyTls,name:fragment_name(&url).unwrap_or_else(||format!("AnyTLS {host}:{port}")),host,port,credential,tls,..Default::default()}
+        ServerProfile{pair_id,protocol:Protocol::AnyTls,name:fragment_name(&url).unwrap_or_else(||format!("AnyTLS {host}:{port}")),host,port,credential,tls,..Default::default()}
     } else if lower.starts_with("trojan://") {
         parse_trojan(line)?
     } else if lower.starts_with("ss://") {
@@ -793,6 +795,7 @@ pub fn build_share_uri(server: &ServerProfile) -> String {
                     qp.append_pair("type", &server.transport.network);
                     if let Some(mode) = &server.transport.mode { qp.append_pair("mode", mode); }
                     if !server.tls.alpn.is_empty() { qp.append_pair("alpn", &server.tls.alpn.join(",")); }
+                    if let Some(pair)=&server.pair_id {qp.append_pair("pair",pair);}
                     qp.append_pair("security", &server.tls.security);
                     if let Some(sni) = &server.tls.server_name {
                         qp.append_pair("sni", sni);
@@ -876,7 +879,7 @@ mod tests {
 
     #[test]
     fn anytls_roundtrip(){
-        let mut p=parse_single_uri("anytls://pa%3Ass%40word@example.org?sni=www.example.org#Demo").unwrap();
+        let mut p=parse_single_uri("anytls://pa%3Ass%40word@example.org?sni=www.example.org&alpn=anytls&pair=12345678901234567890123456789012#Demo").unwrap();
         assert_eq!(p.credential,"pa:ss@word");
         assert_eq!(p.port,443);
         assert!(p.tls.enabled && !p.tls.insecure);
@@ -884,6 +887,8 @@ mod tests {
         let back=parse_single_uri(&build_share_uri(&p)).unwrap();
         assert_eq!(back.protocol,Protocol::AnyTls);
         assert_eq!(back.credential,p.credential);
+        assert_eq!(back.pair_id,p.pair_id);
+        assert_eq!(back.tls.alpn,["anytls"]);
         assert_eq!(back.tls.server_name,p.tls.server_name);
     }
 

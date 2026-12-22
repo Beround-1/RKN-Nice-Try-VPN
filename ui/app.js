@@ -594,7 +594,7 @@
     const subEl = $("heroStatusSub");
     const btnConn = $("btnHeroConnect");
     if (st === "connected") {
-      if (titleEl) titleEl.textContent = appState.exit_ip ? "Выход проверен" :
+      if (titleEl) titleEl.textContent = appState.exit_ip ? (appState.exit_ip.isp === "Cloudflare WARP" ? "Выход через WARP" : "Выход проверен") :
         appState.route_status?.[0] === "Проверяю подключение…" ? "Проверка подключения" : "Выход не подтверждён";
       if (subEl) {
         subEl.textContent = appState.active_server
@@ -685,6 +685,8 @@
   function renderDiagnosticsStrip() {
     const el = $("diagnosticsStrip");
     if (!el || !appState) return;
+    $("btnCopyCheck")?.classList.toggle("hidden", !!appState.diagnostics_running ||
+      !(appState.diagnostics || (appState.vpn_status === "connected" && appState.route_status?.length)));
     if (appState.diagnostics_running) {
       el.classList.remove("hidden");
       el.innerHTML = `<div class="tile-sub">Проверяем IP, WARP, HTTPS и скорость загрузки…</div>`;
@@ -1082,6 +1084,25 @@
       } catch {
         $("githubStatus").textContent="Ошибка проверки обновлений";
       } finally { button.disabled=false; }
+    });
+    $("btnCopyCheck")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      const d = appState.diagnostics;
+      const rows = (d?.paths || appState.route_status || []).map(line => {
+        const protocol = /^(AnyTLS|XHTTP|REALITY|VLESS)\b/i.exec(line)?.[1] || "VPN";
+        const core = /\b(sing-box|Xray|h2|HTTP\/1\.1)\b/i.exec(line)?.[1] || "";
+        const status = /\b\d{1,6} мс/.exec(line)?.[0] || (line.includes("TCP OK") ? "TCP OK" : "нет ответа");
+        return [protocol, core, status].filter(Boolean).join(" · ");
+      });
+      const warp = d ? ["on", "plus"].includes(d.warp) : appState.exit_ip?.isp === "Cloudflare WARP";
+      const text = ["WARP " + (warp ? "подтверждён" : "не подтверждён"), ...rows].join("\n");
+      try {
+        await api("/api/actions/copy-text", "POST", { text });
+        button.textContent = "Отчёт скопирован";
+      } catch {
+        button.textContent = "Не удалось скопировать";
+      }
+      setTimeout(() => { button.textContent = "Скопировать отчёт без IP и ключей"; }, 2500);
     });
     $("btnDiagnostics")?.addEventListener("click", async () => {
       if ($("diagnosticsStrip")) {

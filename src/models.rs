@@ -77,6 +77,7 @@ pub struct ServerProfile {
     pub protocol: Protocol,
     pub host: String,
     pub port: u16,
+    pub pair_id: Option<String>,
     pub credential: String, // UUID for vless/vmess/tuic, password for trojan/hy2/ss
     pub flow: Option<String>,
     pub method: Option<String>, // SS cipher / vmess security
@@ -105,6 +106,7 @@ impl Default for ServerProfile {
             protocol: Protocol::Vless,
             host: String::new(),
             port: 443,
+            pair_id: None,
             credential: String::new(),
             flow: None,
             method: None,
