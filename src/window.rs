@@ -21,7 +21,7 @@ use crate::{
     icon,
     models::VpnStatus,
     tray::{SystemTray, fmt_speed_short},
-    vpn_engine::{VpnEngine, relaunch_as_admin},
+    vpn_engine::VpnEngine,
 };
 
 #[derive(Debug, Clone)]
@@ -38,7 +38,7 @@ pub enum UserEvent {
     ToggleVpn,
     ConnectFastest,
     ToggleVpnMode,
-    ElevateAdmin,
+    SetMode(bool),
     InstallUpdate,
     SetDropOverlay(bool),
 }
@@ -48,6 +48,7 @@ pub fn run_app(
     config: Arc<RwLock<AppConfig>>,
     engine: VpnEngine,
     runtime: Handle,
+    connect_on_start: bool,
 ) -> anyhow::Result<Option<PathBuf>> {
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -97,10 +98,10 @@ pub fn run_app(
                     let _ = ipc_proxy.send_event(UserEvent::ApplyThemeAndGlass);
                 }
                 "install_update" => {
-                    let _=ipc_proxy.send_event(UserEvent::InstallUpdate);
+                    let _ = ipc_proxy.send_event(UserEvent::InstallUpdate);
                 }
-                "elevate_admin" => {
-                    let _ = ipc_proxy.send_event(UserEvent::ElevateAdmin);
+                "mode_tun" | "mode_proxy" => {
+                    let _ = ipc_proxy.send_event(UserEvent::SetMode(body == "mode_tun"));
                 }
                 _ => {
                     if let Some(dir_name) = body.strip_prefix("resize:")
@@ -137,10 +138,8 @@ pub fn run_app(
                             if let Ok(text) = std::fs::read_to_string(&path) {
                                 let n = dnd_engine.import_text(&text, None);
                                 if n > 0 {
-                                    dnd_engine.push_toast(
-                                        format!("Импортировано серверов: {n}"),
-                                        false,
-                                    );
+                                    dnd_engine
+                                        .push_toast(format!("Импортировано серверов: {n}"), false);
                                 } else {
                                     dnd_engine.push_toast(
                                         "Не найдено поддерживаемых VPN-ссылок в файле",
@@ -163,21 +162,26 @@ pub fn run_app(
         .build(&main_window)?;
 
     let tooltip_proxy = proxy.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(1500));
-        if tooltip_proxy.send_event(UserEvent::SyncTrayTooltip).is_err() {
-            break;
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(1500));
+            if tooltip_proxy
+                .send_event(UserEvent::SyncTrayTooltip)
+                .is_err()
+            {
+                break;
+            }
         }
     });
 
-    if cfg_init.auto_connect {
+    if connect_on_start {
         let eng = engine.clone();
         runtime.spawn(async move {
             let _ = eng.connect(None).await;
         });
     }
 
-    let update_proxy=proxy.clone();
+    let update_proxy = proxy.clone();
     let mut tray = Some(SystemTray::new(proxy, Arc::clone(&config), engine.clone()));
     let main_id = main_window.id();
     let mut drop_overlay_shown = false;
@@ -290,7 +294,10 @@ pub fn run_app(
                 }
                 UserEvent::ToggleVpn => {
                     let snap = engine.snapshot(None);
-                    if matches!(snap.vpn_status, VpnStatus::Connected | VpnStatus::Connecting) {
+                    if matches!(
+                        snap.vpn_status,
+                        VpnStatus::Connected | VpnStatus::Connecting
+                    ) {
                         engine.disconnect();
                     } else {
                         let eng = engine.clone();
@@ -305,41 +312,39 @@ pub fn run_app(
                         let _ = eng.connect_fastest().await;
                     });
                 }
-                UserEvent::ToggleVpnMode => {
-                    let new_mode = {
-                        let mut guard = config.write().unwrap_or_else(|e| e.into_inner());
-                        guard.vpn_mode = if guard.vpn_mode == "tun" {
-                            "system_proxy".to_string()
-                        } else {
-                            "tun".to_string()
-                        };
-                        let _ = guard.save();
-                        guard.vpn_mode.clone()
+                UserEvent::ToggleVpnMode | UserEvent::SetMode(_) => {
+                    let cfg = config.read().unwrap_or_else(|e| e.into_inner()).clone();
+                    let tun = match user_ev {
+                        UserEvent::SetMode(value) => value,
+                        _ => cfg.vpn_mode != "tun",
                     };
-                    engine.push_toast(format!("Режим изменён: {new_mode}"), false);
-                }
-                UserEvent::InstallUpdate => {
-                    let eng=engine.clone();
-                    let events=update_proxy.clone();
-                    runtime.spawn(async move {
-                        match crate::updater::install(&eng).await {
-                            Ok(true)=>{let _=events.send_event(UserEvent::QuitApp);}
-                            Ok(false)=>{}
-                            Err(e)=>eng.push_toast(e.to_string(),true),
-                        }
-                    });
-                }
-                UserEvent::ElevateAdmin => {
-                    engine.shutdown();
-                    match relaunch_as_admin() {
-                        Ok(()) => {
-                            tray.take();
-                            *control_flow = ControlFlow::Exit;
-                        }
-                        Err(err) => {
-                            engine.push_toast(err, true);
+                    let status = engine.snapshot(None).vpn_status;
+                    if status == VpnStatus::Connecting {
+                        engine.push_toast("Дождитесь подключения или отключите VPN", true);
+                    } else {
+                        match crate::mode::request(tun, status == VpnStatus::Connected, &cfg) {
+                            Ok(true) => {
+                                engine.shutdown();
+                                tray.take();
+                                *control_flow = ControlFlow::Exit;
+                            }
+                            Ok(false) => {}
+                            Err(e) => engine.push_toast(e.to_string(), true),
                         }
                     }
+                }
+                UserEvent::InstallUpdate => {
+                    let eng = engine.clone();
+                    let events = update_proxy.clone();
+                    runtime.spawn(async move {
+                        match crate::updater::install(&eng).await {
+                            Ok(true) => {
+                                let _ = events.send_event(UserEvent::QuitApp);
+                            }
+                            Ok(false) => {}
+                            Err(e) => eng.push_toast(e.to_string(), true),
+                        }
+                    });
                 }
                 UserEvent::SetDropOverlay(visible) => {
                     if visible != drop_overlay_shown {
@@ -503,7 +508,10 @@ fn set_window_corner_preference(window: &Window, maximized: bool) {
 }
 
 fn clamp_and_center_main_window(window: &Window) {
-    let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) else {
+    let Some(monitor) = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+    else {
         return;
     };
     let scale = monitor.scale_factor().max(1.0);
@@ -575,9 +583,8 @@ pub fn apply_main_window_effects(window: &Window, config: &AppConfig) {
                 }
             };
             unsafe {
-                let _ = windows_sys::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(
-                    hwnd, &margins,
-                );
+                let _ =
+                    windows_sys::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins);
             }
         }
 

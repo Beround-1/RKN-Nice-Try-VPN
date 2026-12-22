@@ -348,6 +348,10 @@ fn build_nodes_egress(servers: &[ServerProfile]) -> (Vec<Value>, Vec<Value>) {
                 attach_tls_and_transport(&mut ob, server, false);
                 outbounds.push(ob);
             }
+            Protocol::AnyTls => {
+                outbounds.push(json!({"type":"anytls","tag":tag,"server":server.host,"server_port":server.port,"password":server.credential,
+                    "tls":{"enabled":true,"server_name":server.tls.server_name.as_ref().unwrap_or(&server.host)}}));
+            }
             Protocol::Trojan => {
                 let mut ob = json!({
                     "type": "trojan",
@@ -685,6 +689,7 @@ mod tests {
         assert!(exe.exists(), "sing-box.exe must be installed at {:?}", exe);
 
         let samples = vec![
+            parse_single_uri("anytls://test@example.org:443?sni=example.org#Demo").unwrap(),
             parse_single_uri("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=xhttp&mode=packet-up&alpn=h2#XHTTP").unwrap(),
             parse_single_uri("vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=a1b2&type=tcp#VLESS").unwrap(),
             parse_single_uri("trojan://mypass@tr.example.com:443?sni=tr.example.com#Trojan").unwrap(),

@@ -548,10 +548,19 @@
     }
     if ($("modePillText")) $("modePillText").textContent = cfg.vpn_mode === "tun" ? "TUN" : "Proxy";
 
-    const elevBtn = $("btnElevateAdmin");
-    if (elevBtn) {
-      elevBtn.classList.toggle("hidden", !!appState.core.is_admin);
-    }
+    const tun = cfg.vpn_mode === "tun";
+    const admin = !!appState.core.is_admin;
+    const busy = st === "connecting";
+    const active = st === "connected";
+    $("btnModeSwitch").textContent = tun && admin ? "Выключить TUN" : "Включить TUN";
+    $("btnModeSwitch").disabled = busy;
+    $("btnModePill").disabled = busy;
+    $("btnUserMode").classList.toggle("hidden", !admin && !tun);
+    $("btnUserMode").textContent = admin ? "Без прав администратора" : "Вернуться к прокси";
+    $("btnUserMode").disabled = busy;
+    $("btnReconnect").classList.toggle("hidden", !active && st !== "error");
+    $("modeStatus").textContent = (active && tun ? "TUN включён" : "TUN выключен") + " · " + (admin ? "Права администратора" : "Обычные права");
+    $("modeDescription").textContent = tun ? (admin ? (active ? "Маршрутизация через виртуальный адаптер" : "Выбран TUN. Адаптер запустится при подключении.") : "Для запуска TUN подтвердите запрос Windows.") : "Системный прокси для приложений, которые его поддерживают.";
 
     // Sidebar status & counts
     if ($("navVpnBadge")) {
@@ -686,7 +695,8 @@
       el.classList.remove("hidden");
       const lines = appState.route_status;
       const tcpFailed = lines.some(x => x.includes("TCP —") || x.includes("Ошибка DNS"));
-      const message = tcpFailed ? "Повторите подключение через точку доступа телефона." :
+      const tlsFailed = lines.some(x=>x.includes("HTTPS сервера —"));
+      const message = tlsFailed ? "Обычный HTTPS до сервера тоже не прошёл. Сравните результат через другую сеть и проверьте время Windows." : tcpFailed ? "Повторите подключение через точку доступа телефона." :
         lines.some(x => x.includes("TCP OK")) ? "Порт доступен, но HTTPS через VPN не прошёл. Проверьте ключи и время Windows." : "";
       el.innerHTML = lines.map(line => '<div class="diag-metric"><strong>' + escHtml(line) + '</strong></div>').join("") +
         (message ? '<div class="tile-sub">' + escHtml(message) + '</div>' : "");
@@ -1036,7 +1046,19 @@
     $("btnWinMin")?.addEventListener("click", () => ipc("minimize"));
     $("btnWinMax")?.addEventListener("click", () => ipc("toggle_maximize"));
     $("btnWinClose")?.addEventListener("click", () => ipc("close"));
-    $("btnElevateAdmin")?.addEventListener("click", () => ipc("elevate_admin"));
+    const toggleMode = () => ipc(appState?.config?.vpn_mode === "tun" && appState?.core?.is_admin ? "mode_proxy" : "mode_tun");
+    $("btnModeSwitch").addEventListener("click", toggleMode);
+    $("btnModePill").addEventListener("click", toggleMode);
+    $("btnUserMode").addEventListener("click", () => ipc("mode_proxy"));
+    $("btnReconnect").addEventListener("click", async () => {
+      const button = $("btnReconnect");
+      button.disabled = true;
+      try {
+        const result = await api("/api/vpn/connect","POST",{server_id: appState?.active_server?.id || null});
+        if (!result.ok) showLocalToast(result.message || "Не удалось подключиться", true);
+        await refreshState();
+      } finally { button.disabled=false; }
+    });
     const installUpdate = () => {
       if (appState?.core?.is_admin) {
         $("githubStatus").textContent = "Запустите клиент без прав администратора или скачайте установщик в разделе «Релизы GitHub».";
@@ -1119,16 +1141,6 @@
     $("btnPingAll")?.addEventListener("click", async () => {
       await api("/api/vpn/ping-all", "POST");
       setTimeout(refreshState, 400);
-    });
-
-    // Mode pill
-    $("btnModePill")?.addEventListener("click", async () => {
-      const nextMode = appState?.config?.vpn_mode === "tun" ? "system_proxy" : "tun";
-      if (nextMode === "tun" && !appState?.core?.is_admin) {
-        showLocalToast("Для режима TUN требуются права Администратора — нажмите жёлтую кнопку «Админ (TUN)»", true);
-        return;
-      }
-      await savePatch({ vpn_mode: nextMode });
     });
 
     // Side quick toggles & selects

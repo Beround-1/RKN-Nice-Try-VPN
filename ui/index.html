@@ -53,9 +53,6 @@
 
       <div class="titlebar-right">
         <button id="btnUpdateBanner" class="update-pill hidden" title="Доступно обновление на GitHub"></button>
-        <button id="btnElevateAdmin" class="admin-pill hidden" title="Перезапустить от имени Администратора для TUN">
-          <span data-i18n="elevate_btn">Админ (TUN)</span>
-        </button>
         <button id="btnModePill" class="mode-pill" title="Переключить Системный прокси / TUN">
           <span class="mode-dot"></span>
           <span id="modePillText">Proxy</span>
@@ -169,6 +166,14 @@
           <div id="viewContainer" class="view-scroll">
             <!-- View: Tunnel Home -->
             <div id="viewTunnel" class="view-pane">
+              <div class="network-controls">
+                <div class="network-copy"><strong id="modeStatus">Режим подключения</strong><span id="modeDescription"></span></div>
+                <div class="network-buttons">
+                  <button id="btnModeSwitch" class="ghost-btn" type="button">Включить TUN</button>
+                  <button id="btnUserMode" class="ghost-btn hidden" type="button">Без прав администратора</button>
+                  <button id="btnReconnect" class="ghost-btn hidden" type="button">Переподключить</button>
+                </div>
+              </div>
               <div class="tunnel-hero-grid">
                 <div class="orb-card">
                   <button id="powerOrbBtn" class="power-orb" data-state="disconnected" aria-label="Toggle VPN">
@@ -458,7 +463,7 @@
     <div id="dropOverlay" class="drop-overlay hidden">
       <div class="drop-box">
         <strong>Отпустите файл конфигурации (.conf / .txt) или QR-код</strong>
-        <span>Импорт серверов WireGuard, VLESS, VMess, Trojan, Hysteria2, TUIC</span>
+        <span>Импорт серверов WireGuard, VLESS, VMess, AnyTLS, Trojan, Hysteria2, TUIC</span>
       </div>
     </div>
 
@@ -475,7 +480,7 @@
             <input id="qrFileInput" type="file" accept="image/*" class="hidden" />
           </div>
           <input id="importGroupInput" type="text" class="text-input" placeholder="Группа серверов (необязательно)" />
-          <textarea id="importTextArea" class="text-area" rows="5" placeholder="Вставьте ссылки vless://, vmess://, trojan://, ss://, hy2://, tuic://, wireguard:// или содержимое WireGuard .conf"></textarea>
+          <textarea id="importTextArea" class="text-area" rows="5" placeholder="Вставьте ссылки vless://, vmess://, trojan://, anytls://, ss://, hy2://, tuic://, wireguard:// или содержимое WireGuard .conf"></textarea>
         </div>
         <div class="modal-footer">
           <button id="btnDecodeQrPick" class="ghost-btn">Скан QR-файла</button>
@@ -585,7 +590,7 @@
             <button id="openGithub" class="ghost-btn">Релизы GitHub</button>
           </div>
           <p id="githubStatus" role="status">Проверка при запуске и каждые 6 часов. Установка по подтверждению.</p>
-          <p>Мультипротокольный клиент нового поколения на ядрах <strong>sing-box и Xray</strong> с дизайном Cosmic Glass: VLESS XHTTP TLS, VLESS XTLS-Reality, VMess, Trojan, Shadowsocks, Hysteria2, TUIC и WireGuard.</p>
+          <p>Мультипротокольный клиент нового поколения на ядрах <strong>sing-box и Xray</strong> с дизайном Cosmic Glass: VLESS XHTTP TLS, VLESS XTLS-Reality, VMess, AnyTLS, Trojan, Shadowsocks, Hysteria2, TUIC и WireGuard.</p>
           <p>Поддерживает системный прокси и TUN-интерфейс, DoH-защиту DNS, раздельное туннелирование по доменам и приложениям <code>.exe</code>, подписки с квотами и оффлайн-сканер QR-кодов.</p>
         </div>
       </div>
@@ -611,6 +616,7 @@
             <span>Протокол</span>
             <select id="editSrvProto" class="field-select">
               <option value="vless">VLESS (TLS / Reality)</option>
+              <option value="anytls">AnyTLS</option>
               <option value="trojan">Trojan</option>
               <option value="hysteria2">Hysteria2</option>
               <option value="tuic">TUIC</option>

@@ -11,6 +11,7 @@ const URI_PREFIXES: &[&str] = &[
     "vless://",
     "vmess://",
     "trojan://",
+    "anytls://",
     "ss://",
     "hysteria2://",
     "hy2://",
@@ -91,6 +92,15 @@ pub fn parse_single_uri(raw: &str) -> Result<ServerProfile, String> {
         parse_vless(line)?
     } else if lower.starts_with("vmess://") {
         parse_vmess(line)?
+    } else if lower.starts_with("anytls://") {
+        let url=Url::parse(line).map_err(|_|"Invalid AnyTLS URI")?;
+        let host=url.host_str().filter(|s|!s.is_empty()).ok_or("Missing host")?.trim_matches(['[',']']).to_string();
+        let credential=decode_percent(url.username());
+        if credential.is_empty() || url.password().is_some(){return Err("Use a URL-encoded AnyTLS password".into())}
+        let port=url.port().unwrap_or(443);
+        let mut tls=build_tls(&query_map(&url),"tls",&host);
+        tls.insecure=false;
+        ServerProfile{protocol:Protocol::AnyTls,name:fragment_name(&url).unwrap_or_else(||format!("AnyTLS {host}:{port}")),host,port,credential,tls,..Default::default()}
     } else if lower.starts_with("trojan://") {
         parse_trojan(line)?
     } else if lower.starts_with("ss://") {
@@ -760,10 +770,11 @@ pub fn build_share_uri(server: &ServerProfile) -> String {
             }
             format!("ss://{userinfo}@{host_part}:{}", server.port)
         }
-        Protocol::Vless | Protocol::Trojan | Protocol::Hysteria2 | Protocol::Tuic => {
+        Protocol::Vless | Protocol::Trojan | Protocol::AnyTls | Protocol::Hysteria2 | Protocol::Tuic => {
             let scheme = match server.protocol {
                 Protocol::Vless => "vless",
                 Protocol::Trojan => "trojan",
+                Protocol::AnyTls => "anytls",
                 Protocol::Hysteria2 => "hysteria2",
                 Protocol::Tuic => "tuic",
                 _ => "vless",
@@ -861,6 +872,19 @@ mod tests {
         assert_eq!(p.tls.security, "reality");
         assert_eq!(p.tls.reality_public_key.as_deref(), Some("publickey123"));
         assert_eq!(p.flow.as_deref(), Some("xtls-rprx-vision"));
+    }
+
+    #[test]
+    fn anytls_roundtrip(){
+        let mut p=parse_single_uri("anytls://pa%3Ass%40word@example.org?sni=www.example.org#Demo").unwrap();
+        assert_eq!(p.credential,"pa:ss@word");
+        assert_eq!(p.port,443);
+        assert!(p.tls.enabled && !p.tls.insecure);
+        p.raw_uri=None;
+        let back=parse_single_uri(&build_share_uri(&p)).unwrap();
+        assert_eq!(back.protocol,Protocol::AnyTls);
+        assert_eq!(back.credential,p.credential);
+        assert_eq!(back.tls.server_name,p.tls.server_name);
     }
 
     #[test]

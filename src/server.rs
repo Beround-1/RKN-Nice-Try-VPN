@@ -229,6 +229,7 @@ async fn update_settings(
     State(state): State<ServerState>,
     Json(patch): Json<AppConfigPatch>,
 ) -> (StatusCode, Json<ActionResp>) {
+    if patch.vpn_mode.is_some(){return ActionResp::err(StatusCode::BAD_REQUEST,"Используйте кнопки режима подключения");}
     let autostart_touched =
         patch.autostart_windows.is_some() || patch.autostart_elevated.is_some();
     let auto_failover_val = patch.auto_failover;
@@ -346,7 +347,7 @@ async fn vpn_import_uri(
     if n == 0 {
         return ActionResp::err(
             StatusCode::BAD_REQUEST,
-            "No valid vless://, vmess://, trojan://, ss://, hy2://, tuic://, or wireguard:// entries found",
+            "No valid vless://, vmess://, trojan://, anytls://, ss://, hy2://, tuic://, or wireguard:// entries found",
         );
     }
     state

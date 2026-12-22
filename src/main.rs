@@ -5,6 +5,7 @@ mod bandwidth;
 mod config;
 mod icon;
 mod models;
+mod mode;
 mod parser;
 mod server;
 mod singbox;
@@ -32,9 +33,17 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| EnvFilter::new("aether_vpn=info,warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    let _instance=match mode::acquire(){
+        Ok(file)=>file,
+        Err(e)=>{rfd::MessageDialog::new().set_title("RKN, Nice Try VPN").set_description(e.to_string()).show();return Ok(())}
+    };
     ensure_clean_exit_proxy();
-
-    let config = Arc::new(RwLock::new(AppConfig::load()));
+    let mut cfg=AppConfig::load();
+    let connect_on_start=match mode::startup(&mut cfg){
+        Ok(connect)=>connect,
+        Err(e)=>{rfd::MessageDialog::new().set_title("Режим VPN").set_description(e.to_string()).show();false}
+    };
+    let config = Arc::new(RwLock::new(cfg));
     let bandwidth = Arc::new(BandwidthTracker::load());
     let update_info: Arc<RwLock<Option<UpdateBannerInfo>>> = Arc::new(RwLock::new(None));
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -60,7 +69,7 @@ fn main() -> anyhow::Result<()> {
     ))?;
 
     info!(port, "RKN, Nice Try VPN HTTP server bound cleanly");
-    window::run_app(port, config, engine.clone(), runtime.handle().clone())?;
+    window::run_app(port, config, engine.clone(), runtime.handle().clone(),connect_on_start)?;
     engine.shutdown();
     ensure_clean_exit_proxy();
     Ok(())

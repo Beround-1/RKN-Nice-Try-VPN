@@ -9,6 +9,8 @@ pub enum Protocol {
     Vless,
     Vmess,
     Trojan,
+    #[serde(rename="anytls")]
+    AnyTls,
     Shadowsocks,
     Hysteria2,
     Tuic,
@@ -21,6 +23,7 @@ impl Protocol {
             Self::Vless => "VLESS",
             Self::Vmess => "VMess",
             Self::Trojan => "Trojan",
+            Self::AnyTls => "AnyTLS",
             Self::Shadowsocks => "Shadowsocks",
             Self::Hysteria2 => "Hysteria2",
             Self::Tuic => "TUIC",

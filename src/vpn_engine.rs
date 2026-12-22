@@ -16,7 +16,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::{
     bandwidth::BandwidthTracker,
@@ -377,6 +377,7 @@ impl VpnEngine {
             "vless" => Protocol::Vless,
             "vmess" => Protocol::Vmess,
             "trojan" => Protocol::Trojan,
+            "anytls" => Protocol::AnyTls,
             "shadowsocks" | "ss" => Protocol::Shadowsocks,
             "hysteria2" | "hy2" => Protocol::Hysteria2,
             "tuic" => Protocol::Tuic,
@@ -402,7 +403,7 @@ impl VpnEngine {
             } else if req.sni.as_ref().is_some_and(|s| !s.trim().is_empty())
                 || matches!(
                     proto,
-                    Protocol::Trojan | Protocol::Hysteria2 | Protocol::Tuic
+                    Protocol::Trojan | Protocol::AnyTls | Protocol::Hysteria2 | Protocol::Tuic
                 )
             {
                 "tls".to_string()
@@ -862,6 +863,19 @@ impl VpnEngine {
             nodes.retain(|s| crate::xray::base_id(&s.id) == s.id);
             if cfg.vpn_mode != "tun" && a.protocol == Protocol::Vless {
                 let mut jobs = tokio::task::JoinSet::new();
+                if let Some(tls) = nodes
+                    .iter()
+                    .find(|s| {
+                        s.transport.network == "xhttp"
+                            && s.tls.security == "tls"
+                            && s.tls.server_name.as_ref() == Some(&s.host)
+                    })
+                    .cloned()
+                {
+                    jobs.spawn(
+                        async move { check_server_https(&tls.host, tls.port).await.to_string() },
+                    );
+                }
                 for s in nodes.into_iter().take(4) {
                     jobs.spawn(async move {
                         let status = endpoint_check(&s.host, s.port).await;
@@ -1127,7 +1141,7 @@ impl VpnEngine {
             .clone();
         if cfg.vpn_mode == "tun" && !is_running_as_admin() {
             let msg = if cfg.language == "ru" {
-                "Для режима TUN требуются права администратора. Нажмите «Админ (TUN)» в шапке или используйте Системный прокси."
+                "Для режима TUN требуются права администратора. Выберите «Включить TUN» или используйте Системный прокси."
             } else {
                 "TUN mode requires Administrator privileges. Elevate or switch to System Proxy."
             };
@@ -1336,7 +1350,10 @@ impl VpnEngine {
         }
 
         if cfg.vpn_mode == "system_proxy" {
-            set_windows_system_proxy(true, Some(mixed_port));
+            if let Err(err) = system_proxy(Some(mixed_port)) {
+                self.disconnect();
+                return Err(format!("Ошибка системного прокси: {err}"));
+            }
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.proxy_applied = true;
         }
@@ -1365,7 +1382,9 @@ impl VpnEngine {
         self.stop_child_only();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.proxy_applied || guard.kill_switch_blocked {
-            set_windows_system_proxy(false, None);
+            if let Err(e) = system_proxy(None) {
+                warn!("Не удалось восстановить прокси Windows: {e}");
+            }
             guard.proxy_applied = false;
             guard.kill_switch_blocked = false;
         }
@@ -1802,10 +1821,14 @@ impl VpnEngine {
                     guard.upload_bps = 0;
                     guard.connections.clear();
                     if cfg.kill_switch && cfg.vpn_mode == "system_proxy" {
-                        set_windows_system_proxy(true, Some(9));
+                        if let Err(e) = system_proxy(Some(9)) {
+                            warn!("Сбой Kill Switch: {e}");
+                        }
                         guard.kill_switch_blocked = true;
                     } else if guard.proxy_applied {
-                        set_windows_system_proxy(false, None);
+                        if let Err(e) = system_proxy(None) {
+                            warn!("Не удалось восстановить прокси Windows: {e}");
+                        }
                         guard.proxy_applied = false;
                     }
                     drop(guard);
@@ -2010,6 +2033,30 @@ async fn tcp_ping_batch(servers: &[ServerProfile]) -> HashMap<String, Option<u32
     out
 }
 
+// Test only the configured TLS origin. Do not forward the key, path or headers,
+// follow redirects, use third-party diagnostic sites directly, or weaken TLS.
+async fn check_server_https(host: &str, port: u16) -> &'static str {
+    let Ok(mut url) = url::Url::parse("https://localhost/") else {
+        return "Некорректный адрес";
+    };
+    if url.set_host(Some(host)).is_err() || url.set_port(Some(port)).is_err() {
+        return "Некорректный адрес";
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .build()
+    else {
+        return "Ошибка проверки TLS";
+    };
+    match client.head(url).send().await {
+        Ok(_) => "HTTPS сервера доступен",
+        Err(e) if e.is_timeout() => "HTTPS сервера — тайм-аут",
+        Err(_) => "HTTPS сервера — ошибка соединения или TLS",
+    }
+}
+
 async fn endpoint_check(host: &str, port: u16) -> &'static str {
     match tokio::time::timeout(
         Duration::from_secs(3),
@@ -2070,8 +2117,7 @@ pub fn apply_windows_autostart(enable: bool, elevated: bool) -> Result<(), Strin
         if elevated {
             if !is_running_as_admin() {
                 return Err(
-                    "Для автозапуска без окна UAC сначала нажмите «Админ (TUN)» в шапке окна"
-                        .to_string(),
+                    "Для автозапуска без окна UAC сначала выберите «Включить TUN»".to_string(),
                 );
             }
             let out = run_hidden_command(
@@ -2134,102 +2180,128 @@ pub fn is_running_as_admin() -> bool {
     }
 }
 
-pub fn relaunch_as_admin() -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-        let exe_w: Vec<u16> = exe.to_string_lossy().encode_utf16().chain([0]).collect();
-        let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
-        // SAFETY: `ShellExecuteW` receives null-terminated UTF-16 verb and executable path.
-        let code = unsafe {
-            windows_sys::Win32::UI::Shell::ShellExecuteW(
-                std::ptr::null_mut(),
-                verb_w.as_ptr(),
-                exe_w.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-            ) as isize
-        };
-        if code <= 32 {
-            return Err(format!("UAC elevation cancelled or failed (code {code})"));
-        }
-        Ok(())
+#[derive(serde::Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct ProxySnapshot {
+    enabled: Option<u32>,
+    server: Option<String>,
+    bypass: Option<String>,
+}
+#[derive(serde::Serialize, Deserialize)]
+struct ProxyBackup {
+    previous: ProxySnapshot,
+    applied: ProxySnapshot,
+}
+
+fn read_setting<T: winreg::types::FromRegValue>(
+    key: &winreg::RegKey,
+    name: &str,
+) -> std::io::Result<Option<T>> {
+    match key.get_value(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Err("Elevation only supported on Windows".to_string())
+}
+fn write_setting<T: winreg::types::ToRegValue>(
+    key: &winreg::RegKey,
+    name: &str,
+    value: &Option<T>,
+) -> std::io::Result<()> {
+    if let Some(v) = value {
+        return key.set_value(name, v);
+    }
+    match key.delete_value(name) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+impl ProxySnapshot {
+    fn read(key: &winreg::RegKey) -> std::io::Result<Self> {
+        Ok(Self {
+            enabled: read_setting(key, "ProxyEnable")?,
+            server: read_setting(key, "ProxyServer")?,
+            bypass: read_setting(key, "ProxyOverride")?,
+        })
+    }
+    fn write(&self, key: &winreg::RegKey) -> std::io::Result<()> {
+        write_setting(key, "ProxyServer", &self.server)?;
+        write_setting(key, "ProxyOverride", &self.bypass)?;
+        write_setting(key, "ProxyEnable", &self.enabled)
     }
 }
 
-pub fn set_windows_system_proxy(enable: bool, port: Option<u16>) {
-    #[cfg(target_os = "windows")]
-    {
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-        let enable_val = if enable { "1" } else { "0" };
-        let _ = run_hidden_command(
-            &PathBuf::from("reg.exe"),
-            &[
-                "add",
-                key,
-                "/v",
-                "ProxyEnable",
-                "/t",
-                "REG_DWORD",
-                "/d",
-                enable_val,
-                "/f",
-            ],
-        );
-        if enable && let Some(p) = port {
-            let server = format!("127.0.0.1:{p}");
-            let bypass = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
-            let _ = run_hidden_command(
-                &PathBuf::from("reg.exe"),
-                &[
-                    "add",
-                    key,
-                    "/v",
-                    "ProxyServer",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &server,
-                    "/f",
-                ],
-            );
-            let _ = run_hidden_command(
-                &PathBuf::from("reg.exe"),
-                &[
-                    "add",
-                    key,
-                    "/v",
-                    "ProxyOverride",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    bypass,
-                    "/f",
-                ],
-            );
+fn update_proxy(
+    key: &winreg::RegKey,
+    path: &std::path::Path,
+    port: Option<u16>,
+) -> anyhow::Result<()> {
+    let current = ProxySnapshot::read(key)?;
+    let previous = if path.exists() {
+        let backup: ProxyBackup = serde_json::from_slice(&std::fs::read(path)?)?;
+        if backup.applied != current {
+            // Windows or a different application has taken control.
+            std::fs::remove_file(path)?;
+            if port.is_some() {
+                anyhow::bail!("Прокси Windows изменён другой программой")
+            }
+            return Ok(());
         }
-        #[link(name = "wininet")]
-        unsafe extern "system" {
-            fn InternetSetOptionW(
-                hinternet: *mut std::ffi::c_void,
-                dwoption: u32,
-                lpbuffer: *const std::ffi::c_void,
-                dwbufferlength: u32,
-            ) -> i32;
+        backup.previous
+    } else if port.is_none() {
+        return Ok(());
+    } else {
+        current.clone()
+    };
+    if let Some(port) = port {
+        let applied=ProxySnapshot{enabled:Some(1),server:Some(format!("127.0.0.1:{port}")),bypass:Some("localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>".into())};
+        let data = serde_json::to_vec(&ProxyBackup {
+            previous: previous.clone(),
+            applied: applied.clone(),
+        })?;
+        std::fs::create_dir_all(
+            path.parent()
+                .ok_or_else(|| anyhow::anyhow!("Missing data directory"))?,
+        )?;
+        let temp = path.with_extension("tmp");
+        std::fs::write(&temp, data)?;
+        std::fs::rename(temp, path)?;
+        if let Err(e) = applied.write(key) {
+            previous.write(key)?;
+            std::fs::remove_file(path)?;
+            return Err(e.into());
         }
-        // SAFETY: Null handle broadcasts `INTERNET_OPTION_SETTINGS_CHANGED` (39) and `INTERNET_OPTION_REFRESH` (37).
-        unsafe {
-            let _ = InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null(), 0);
-            let _ = InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null(), 0);
-        }
+    } else {
+        previous.write(key)?;
+        std::fs::remove_file(path)?;
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (enable, port);
+    Ok(())
+}
+
+fn system_proxy(port: Option<u16>) -> anyhow::Result<()> {
+    let path = app_data_dir().join("proxy-session.json");
+    if port.is_none() && !path.exists() {
+        return Ok(());
+    }
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        winreg::enums::KEY_QUERY_VALUE | winreg::enums::KEY_SET_VALUE,
+    )?;
+    update_proxy(&key, &path, port)?;
+    #[link(name = "wininet")]
+    unsafe extern "system" {
+        fn InternetSetOptionW(
+            hinternet: *mut std::ffi::c_void,
+            dwoption: u32,
+            lpbuffer: *const std::ffi::c_void,
+            dwbufferlength: u32,
+        ) -> i32;
+    }
+    // SAFETY: Null handle broadcasts `INTERNET_OPTION_SETTINGS_CHANGED` (39) and `INTERNET_OPTION_REFRESH` (37).
+    unsafe {
+        let _ = InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null(), 0);
+        let _ = InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null(), 0);
+    }
+    Ok(())
 }
 
 fn probe_singbox_version() -> Option<String> {
@@ -2325,8 +2397,9 @@ fn now_unix_secs() -> u64 {
 }
 
 pub fn ensure_clean_exit_proxy() {
-    set_windows_system_proxy(false, None);
-    info!("Verified Windows system proxy disabled cleanly");
+    if let Err(e) = system_proxy(None) {
+        warn!("Не удалось восстановить прокси Windows: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -2363,6 +2436,8 @@ async fn live_pair() {
             .connect(Some(profiles[0].id.clone()))
             .await
             .map_err(|_| "connect")?;
+        let tls_status = check_server_https(&profiles[0].host, profiles[0].port).await;
+        println!("XHTTP check {tls_status}");
         let d = engine.run_diagnostics().await;
         println!(
             "XHTTP WARP={:?} HTTPS={:?} speed={:?}",
@@ -2450,4 +2525,33 @@ async fn live_pair() {
     .await;
     engine.shutdown();
     assert_eq!(result, Ok(true));
+}
+
+#[test]
+fn restore_only_owned_proxy_values() {
+    // Use a fresh per-test key, never Windows Internet Settings.
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).unwrap();
+    let id = hex::encode(nonce);
+    let path = std::env::temp_dir().join(format!("vpn-proxy-{id}.json"));
+    let keyname = format!(r"Software\AetherVpnTest_{id}");
+    let root = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let (key, _) = root.create_subkey(&keyname).unwrap();
+    key.set_value("ProxyEnable", &1u32).unwrap();
+    key.set_value("ProxyServer", &"proxy.test:8123").unwrap();
+    let initial = ProxySnapshot::read(&key).unwrap();
+    update_proxy(&key, &path, Some(10808)).unwrap();
+    update_proxy(&key, &path, Some(9)).unwrap();
+    update_proxy(&key, &path, None).unwrap();
+    assert_eq!(initial, ProxySnapshot::read(&key).unwrap());
+    update_proxy(&key, &path, Some(10808)).unwrap();
+    key.set_value("ProxyServer", &"changed.test:1234").unwrap();
+    update_proxy(&key, &path, None).unwrap();
+    assert_eq!(
+        ProxySnapshot::read(&key).unwrap().server.as_deref(),
+        Some("changed.test:1234")
+    );
+    assert!(!path.exists());
+    drop(key);
+    root.delete_subkey(&keyname).unwrap();
 }
