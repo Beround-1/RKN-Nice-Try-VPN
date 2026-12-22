@@ -236,6 +236,7 @@ pub struct DiagnosticsResult {
     pub warp: Option<String>,
     pub transport: Option<String>,
     pub trace_colo: Option<String>,
+    pub paths: Vec<String>,
     pub error: Option<String>,
 }
 

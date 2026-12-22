@@ -1,6 +1,6 @@
 #define MyAppName "RKN, Nice Try VPN"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.2.1"
 #endif
 #ifndef OutputDirPath
   #define OutputDirPath "..\dist"

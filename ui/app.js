@@ -583,7 +583,7 @@
     const subEl = $("heroStatusSub");
     const btnConn = $("btnHeroConnect");
     if (st === "connected") {
-      if (titleEl) titleEl.textContent = t("st_connected");
+      if (titleEl) titleEl.textContent = appState.exit_ip ? "Выход проверен" : "Выход не подтверждён";
       if (subEl) {
         subEl.textContent = appState.active_server
           ? `${appState.active_server.name} (${appState.active_server.protocol.toUpperCase()})`
@@ -613,12 +613,12 @@
         : "Добавьте сервер или подписку";
     }
     const ex = appState.exit_ip;
-    if ($("tileExitIp")) $("tileExitIp").textContent = ex ? ex.ip : st === "connected" ? "Определение..." : "—";
+    if ($("tileExitIp")) $("tileExitIp").textContent = ex ? ex.ip : st === "connected" ? "Нет данных" : "—";
     if ($("tileExitLocation")) {
       $("tileExitLocation").textContent = ex
         ? `${[ex.country, ex.city].filter(Boolean).join(", ")}${ex.isp ? ` · ${ex.isp}` : ""}`
         : st === "connected"
-        ? "Запрос внешнего IP..."
+        ? "Проверьте через «Диагностика и скорость»"
         : "Определяется после подключения";
     }
     if ($("tileSessionTime")) $("tileSessionTime").textContent = fmtDuration(appState.connected_since);
@@ -688,6 +688,7 @@
       ? `${d.exit_ip.ip} (${countryCodeToFlag(d.exit_ip.country_code)} ${d.exit_ip.country || ""})`
       : "—";
     el.innerHTML = `
+      ${(d.paths || []).map(path => '<div class="diag-metric"><strong>' + escHtml(path) + '</strong></div>').join("")}
       <div class="diag-metric"><span>Скорость загрузки</span><strong>${d.speed_dl_mbps != null ? `${d.speed_dl_mbps} Мбит/с` : "—"}</strong></div>
       <div class="diag-metric"><span>Отклик Cloudflare</span><strong>${d.latency_ms != null ? `${d.latency_ms} мс` : "—"}${d.trace_colo ? ` (${escHtml(d.trace_colo)})` : ""}</strong></div>
       <div class="diag-metric"><span>Внешний IP VPN</span><strong>${escHtml(ipTxt)}</strong></div>

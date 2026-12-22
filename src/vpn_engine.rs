@@ -781,13 +781,11 @@ impl VpnEngine {
             return;
         }
         let port = cfg.clash_api_port;
-        for _ in 0..2 {
-            let result = self
-                .clash_urltest_batch(port, std::slice::from_ref(&active))
-                .await;
-            if result.get(&active.id).is_some_and(Option::is_some) {
-                return;
-            }
+        let result = self
+            .clash_urltest_batch(port, std::slice::from_ref(&active))
+            .await;
+        if result.get(&active.id).is_some_and(Option::is_some) {
+            return;
         }
         let tests = self.clash_urltest_batch(port, &alternates).await;
         let Some(next) = alternates
@@ -907,18 +905,29 @@ impl VpnEngine {
             let sem_c = Arc::clone(&sem);
             handles.push(tokio::spawn(async move {
                 let _permit = sem_c.acquire().await;
-                let url = format!(
-                    "http://127.0.0.1:{clash_port}/proxies/{tag}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3500"
-                );
-                let ms = match client.get(&url).timeout(Duration::from_millis(4200)).send().await {
-                    Ok(resp) if resp.status().is_success() => resp
-                        .json::<DelayResp>()
+                let url = format!("http://127.0.0.1:{clash_port}/proxies/{tag}/delay");
+                let mut ms = None;
+                for target in [
+                    "https://www.gstatic.com/generate_204",
+                    "https://www.cloudflare.com/cdn-cgi/trace",
+                ] {
+                    if let Ok(resp) = client
+                        .get(format!(
+                            "{url}?url={}&timeout=4500",
+                            url::form_urlencoded::byte_serialize(target.as_bytes())
+                                .collect::<String>()
+                        ))
+                        .timeout(Duration::from_millis(5100))
+                        .send()
                         .await
-                        .ok()
-                        .and_then(|d| d.delay)
-                        .filter(|&ms| ms > 0),
-                    _ => None,
-                };
+                        && resp.status().is_success()
+                        && let Ok(data) = resp.json::<DelayResp>().await
+                        && let Some(value) = data.delay.filter(|n| *n > 0)
+                    {
+                        ms = Some(value);
+                        break;
+                    }
+                }
                 (id, ms)
             }));
         }
@@ -1411,6 +1420,85 @@ impl VpnEngine {
     }
 
     /// Runs live tunnel speedtest and Exit IP / Cloudflare trace leak verification.
+    // Only check loaded profiles belonging to this VLESS account.
+    async fn diagnose_pair(&self, active: &Option<String>) -> Vec<String> {
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let nodes = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(a) = g.servers.iter().find(|s| Some(&s.id) == active.as_ref()) else {
+                return vec![];
+            };
+            if a.protocol != Protocol::Vless
+                || a.credential.is_empty()
+                || g.vpn_status != VpnStatus::Connected
+            {
+                return vec![];
+            }
+            g.servers
+                .iter()
+                .filter(|s| {
+                    s.protocol == Protocol::Vless
+                        && s.credential == a.credential
+                        && g.loaded_node_ids.contains(&s.id)
+                })
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let direct = async {
+            let mut checks = Vec::new();
+            for s in &nodes {
+                if cfg.vpn_mode == "tun" {
+                    checks.push("TUN");
+                    continue;
+                }
+                let status = match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::net::lookup_host((s.host.as_str(), s.port)),
+                )
+                .await
+                {
+                    Ok(Ok(mut ips)) => {
+                        if ips.next().is_none() {
+                            "DNS — нет адреса"
+                        } else if tcp_ping_ms(&s.host, s.port).await.is_some() {
+                            "TCP OK"
+                        } else {
+                            "TCP — нет ответа"
+                        }
+                    }
+                    _ => "Ошибка DNS",
+                };
+                checks.push(status)
+            }
+            checks
+        };
+        let (ports, tests) =
+            tokio::join!(direct, self.clash_urltest_batch(cfg.clash_api_port, &nodes));
+        nodes
+            .iter()
+            .zip(ports)
+            .map(|(s, port)| {
+                let kind = if s.transport.network == "xhttp" {
+                    "XHTTP"
+                } else if s.tls.security == "reality" {
+                    "REALITY"
+                } else {
+                    "VLESS"
+                };
+                let result = match tests.get(&s.id).copied().flatten() {
+                    Some(n) => format!("HTTPS {n} мс"),
+                    None => "HTTPS не прошёл".into(),
+                };
+                format!("{kind} · {port} · {result}")
+            })
+            .collect()
+    }
+
     pub async fn run_diagnostics(&self) -> DiagnosticsResult {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1465,47 +1553,55 @@ impl VpnEngine {
             ..Default::default()
         };
 
-        match client_res {
-            Err(err) => {
-                diag.error = Some(err);
-            }
-            Ok(client) => {
-                let t0 = Instant::now();
-                if let Some((ip, warp, colo)) = trace(&client).await {
-                    diag.latency_ms = Some(t0.elapsed().as_millis().max(1) as u32);
-                    diag.exit_ip = Some(ip);
-                    diag.warp = warp;
-                    diag.trace_colo = colo;
-                } else {
-                    diag.error = Some("Не удалось проверить выход через Cloudflare".into());
+        let checks = self.diagnose_pair(&active);
+        let measure = async {
+            match client_res {
+                Err(err) => {
+                    diag.error = Some(err);
                 }
-                if !client
-                    .get("https://www.gstatic.com/generate_204")
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status().as_u16() == 204)
-                {
-                    diag.error = Some("Проверка HTTPS не прошла (gstatic)".into());
-                }
-                let dl_start = Instant::now();
-                if let Ok(mut resp) = client
-                    .get("https://speed.cloudflare.com/__down?bytes=5000000")
-                    .send()
-                    .await
-                {
-                    let mut total_bytes: u64 = 0;
-                    while let Ok(Some(chunk)) = resp.chunk().await {
-                        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                Ok(client) => {
+                    let t0 = Instant::now();
+                    if let Some((ip, warp, colo)) = trace(&client).await {
+                        diag.latency_ms = Some(t0.elapsed().as_millis().max(1) as u32);
+                        diag.exit_ip = Some(ip);
+                        diag.warp = warp;
+                        diag.trace_colo = colo;
+                    } else {
+                        diag.error = Some("Не удалось проверить выход через Cloudflare".into());
                     }
-                    let secs = dl_start.elapsed().as_secs_f64().max(0.05);
-                    if total_bytes == 5_000_000 && resp.status().is_success() {
-                        let mbps = (total_bytes as f64 * 8.0) / (secs * 1_000_000.0);
-                        diag.speed_dl_mbps = Some((mbps * 10.0).round() / 10.0);
+                    let gstatic_ok = client
+                        .get("https://www.gstatic.com/generate_204")
+                        .send()
+                        .await
+                        .is_ok_and(|r| r.status().as_u16() == 204);
+                    if !gstatic_ok {
+                        diag.error = Some("Проверка HTTPS не прошла (gstatic)".into());
+                    }
+                    if diag.exit_ip.is_none() && !gstatic_ok {
+                        diag.error = Some("Оба сайта недоступны через локальный прокси".into());
+                        return;
+                    }
+                    let dl_start = Instant::now();
+                    if let Ok(mut resp) = client
+                        .get("https://speed.cloudflare.com/__down?bytes=5000000")
+                        .send()
+                        .await
+                    {
+                        let mut total_bytes: u64 = 0;
+                        while let Ok(Some(chunk)) = resp.chunk().await {
+                            total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                        }
+                        let secs = dl_start.elapsed().as_secs_f64().max(0.05);
+                        if total_bytes == 5_000_000 && resp.status().is_success() {
+                            let mbps = (total_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+                            diag.speed_dl_mbps = Some((mbps * 10.0).round() / 10.0);
+                        }
                     }
                 }
             }
-        }
-
+        };
+        let (paths, ()) = tokio::join!(checks, measure);
+        diag.paths = paths;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.diagnostics_running = false;
         if guard.active_server_id != active
@@ -1514,9 +1610,7 @@ impl VpnEngine {
             return DiagnosticsResult::default();
         }
         guard.diagnostics = Some(diag.clone());
-        if let Some(ip) = &diag.exit_ip {
-            guard.exit_ip = Some(ip.clone());
-        }
+        guard.exit_ip = diag.exit_ip.clone();
         diag
     }
 
@@ -2165,6 +2259,7 @@ async fn live_pair() {
             engine.inner.lock().unwrap().active_server_id.as_ref() == Some(&profiles[1].id);
         println!("switched={switched}");
         let b = engine.run_diagnostics().await;
+        println!("switched probes {:?} {:?}", d.paths, b.paths);
         println!(
             "REALITY WARP={:?} HTTPS={:?} speed={:?}",
             b.warp, b.error, b.speed_dl_mbps
@@ -2183,6 +2278,10 @@ async fn live_pair() {
         println!("switched back={reverse}");
         Ok::<_, &str>(
             reverse
+                && d.paths.len() == 2
+                && d.paths.iter().all(|s| s.contains(" мс"))
+                && b.paths[0].contains("не прошёл")
+                && b.paths[1].contains(" мс")
                 && switched
                 && [d, b]
                     .iter()
