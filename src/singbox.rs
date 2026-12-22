@@ -285,9 +285,9 @@ fn build_nodes_egress(servers: &[ServerProfile]) -> (Vec<Value>, Vec<Value>) {
 
     for server in servers {
         let tag = node_tag(&server.id);
-        if server.transport.network == "xhttp" {
+        if server.transport.network == "xhttp" || server.id.ends_with("_xr") {
             // Resolved by xray::prepare before either core starts.
-            outbounds.push(json!({"type":"xray-xhttp","tag":tag}));
+            outbounds.push(json!({"type":"xray-bridge","tag":tag}));
             continue;
         }
         match server.protocol {

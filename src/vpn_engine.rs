@@ -86,6 +86,8 @@ struct MutableEngine {
     connected_since: Option<u64>,
     active_server_id: Option<String>,
     loaded_node_ids: Vec<String>,
+    routes: Vec<ServerProfile>,
+    route_status: Vec<String>,
     exit_ip: Option<ExitIpInfo>,
     download_bps: u64,
     upload_bps: u64,
@@ -120,12 +122,26 @@ pub struct VpnEngine {
     toast_seq: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     http_client: reqwest::Client,
+    local_client: reqwest::Client,
+    route_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl VpnEngine {
     pub fn new(config: Arc<RwLock<AppConfig>>, bandwidth: Arc<BandwidthTracker>) -> Self {
         let mut servers = load_json_vec::<ServerProfile>(&servers_file_path());
         for s in &mut servers {
+            if let Some(uri) = s.raw_uri.as_deref()
+                && s.protocol == Protocol::Vless
+                && uri.contains("&amp;")
+                && let Ok(clean) = crate::parser::parse_single_uri(uri)
+                && clean.credential == s.credential
+                && clean.host == s.host
+            {
+                s.transport = clean.transport;
+                s.tls = clean.tls;
+                s.flow = clean.flow;
+                s.raw_uri = clean.raw_uri;
+            }
             if s.transport.network == "httpupgrade"
                 && let Some(raw) = &s.raw_uri
                 && let Ok(parsed) = crate::parser::parse_single_uri(raw)
@@ -155,6 +171,8 @@ impl VpnEngine {
                 connected_since: None,
                 active_server_id: None,
                 loaded_node_ids: Vec::new(),
+                routes: Vec::new(),
+                route_status: Vec::new(),
                 exit_ip: None,
                 download_bps: 0,
                 upload_bps: 0,
@@ -183,6 +201,12 @@ impl VpnEngine {
             toast_seq: Arc::new(AtomicU64::new(1)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             http_client,
+            local_client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(6))
+                .build()
+                .unwrap_or_default(),
+            route_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
 
         engine.spawn_monitor_loop();
@@ -223,11 +247,21 @@ impl VpnEngine {
         let active_server = guard
             .active_server_id
             .as_ref()
-            .and_then(|id| guard.servers.iter().find(|s| &s.id == id).cloned())
+            .and_then(|id| {
+                guard
+                    .servers
+                    .iter()
+                    .find(|s| s.id == crate::xray::base_id(id))
+                    .cloned()
+            })
             .or_else(|| {
-                cfg.selected_server_id
-                    .as_ref()
-                    .and_then(|id| guard.servers.iter().find(|s| &s.id == id).cloned())
+                cfg.selected_server_id.as_ref().and_then(|id| {
+                    guard
+                        .servers
+                        .iter()
+                        .find(|s| s.id == crate::xray::base_id(id))
+                        .cloned()
+                })
             })
             .or_else(|| guard.servers.first().cloned());
 
@@ -245,6 +279,12 @@ impl VpnEngine {
             vpn_error: guard.vpn_error.clone(),
             connected_since: guard.connected_since,
             active_server,
+            route_status: guard.route_status.clone(),
+            active_route: guard
+                .routes
+                .iter()
+                .find(|s| Some(&s.id) == guard.active_server_id.as_ref())
+                .map(crate::xray::label),
             exit_ip: guard.exit_ip.clone(),
             download_bps: guard.download_bps,
             upload_bps: guard.upload_bps,
@@ -662,7 +702,7 @@ impl VpnEngine {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.servers.retain(|s| s.id != server_id);
             save_json_vec(&servers_file_path(), &guard.servers);
-            guard.active_server_id.as_deref() == Some(server_id)
+            guard.active_server_id.as_deref().map(crate::xray::base_id) == Some(server_id)
         };
         if was_active {
             self.disconnect();
@@ -685,11 +725,11 @@ impl VpnEngine {
         if !exists {
             return;
         }
-        let (clash_port, mixed_port) = {
+        let clash_port = {
             let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
             cfg.selected_server_id = Some(server_id.to_string());
             let _ = cfg.save();
-            (cfg.clash_api_port, cfg.mixed_port)
+            cfg.clash_api_port
         };
 
         if connected && in_loaded {
@@ -697,9 +737,10 @@ impl VpnEngine {
             let id = server_id.to_owned();
             let target_tag = node_tag(server_id);
             tokio::spawn(async move {
+                let lock = eng.route_lock.lock().await;
                 let url = format!("http://127.0.0.1:{clash_port}/proxies/proxy");
                 let ok = eng
-                    .http_client
+                    .local_client
                     .put(&url)
                     .json(&serde_json::json!({ "name": target_tag }))
                     .send()
@@ -709,11 +750,13 @@ impl VpnEngine {
                     {
                         let mut g = eng.inner.lock().unwrap_or_else(|e| e.into_inner());
                         g.active_server_id = Some(id);
+                        g.route_status = vec!["Проверяю подключение…".into()];
                         g.exit_ip = None;
                         g.diagnostics = None;
                     }
                     eng.push_log(format!("[Aether] Instant switch -> {target_tag}"));
-                    eng.refresh_exit_ip(mixed_port).await;
+                    drop(lock);
+                    eng.check_routes(true).await;
                 }
             });
             return;
@@ -741,95 +784,150 @@ impl VpnEngine {
         let _ = cfg.save();
     }
 
-    async fn check_backup(&self) {
+    // Probe the pair in parallel at startup. In steady state probe only the active route.
+    async fn check_routes(&self, initial: bool) {
+        let _serial = self.route_lock.lock().await;
         let cfg = self
             .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if !cfg.auto_failover {
-            return;
-        }
-        let (active, alternates, pid) = {
+        let (a, mut nodes, pid, needs_exit) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.vpn_status != VpnStatus::Connected {
                 return;
             }
             let Some(a) = g
-                .servers
+                .routes
                 .iter()
                 .find(|s| Some(&s.id) == g.active_server_id.as_ref())
             else {
                 return;
             };
-            let others = g
-                .servers
-                .iter()
-                .filter(|s| {
-                    s.id != a.id
-                        && g.loaded_node_ids.contains(&s.id)
-                        && (a.protocol != Protocol::Vless
-                            || (s.protocol == Protocol::Vless
-                                && !a.credential.is_empty()
-                                && a.credential == s.credential))
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            (a.clone(), others, g.child.as_ref().map(Child::id))
+            let mut nodes = vec![a.clone()];
+            if cfg.auto_failover {
+                nodes.extend(
+                    g.routes
+                        .iter()
+                        .filter(|s| {
+                            s.id != a.id
+                                && (a.protocol != Protocol::Vless
+                                    || (s.protocol == Protocol::Vless
+                                        && !a.credential.is_empty()
+                                        && a.credential == s.credential))
+                        })
+                        .cloned(),
+                );
+            }
+            (
+                a.clone(),
+                nodes,
+                g.child.as_ref().map(Child::id),
+                g.exit_ip.is_none(),
+            )
         };
-        if alternates.is_empty() {
-            return;
-        }
         let port = cfg.clash_api_port;
-        let result = self
-            .clash_urltest_batch(port, std::slice::from_ref(&active))
-            .await;
-        if result.get(&active.id).is_some_and(Option::is_some) {
-            return;
-        }
-        let tests = self.clash_urltest_batch(port, &alternates).await;
-        let Some(next) = alternates
-            .iter()
-            .find(|s| tests.get(&s.id).is_some_and(Option::is_some))
-        else {
-            self.push_log("[VPN] Ни один резервный профиль не прошёл проверку HTTPS");
-            return;
-        };
-        if !self
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .auto_failover
-        {
-            return;
-        }
         let current = |g: &MutableEngine| {
             g.vpn_status == VpnStatus::Connected
                 && g.child.as_ref().map(Child::id) == pid
-                && g.active_server_id.as_ref() == Some(&active.id)
+                && g.active_server_id.as_ref() == Some(&a.id)
         };
-        if !current(&self.inner.lock().unwrap_or_else(|e| e.into_inner())) {
+        let mut tests = if initial || needs_exit {
+            self.clash_urltest_batch(port, &nodes).await
+        } else {
+            let mut tests = self
+                .clash_urltest_batch(port, std::slice::from_ref(&a))
+                .await;
+            if tests.get(&a.id).is_some_and(Option::is_some) {
+                return;
+            }
+            tests.extend(self.clash_urltest_batch(port, &nodes[1..]).await);
+            tests
+        };
+        let next = nodes
+            .iter()
+            .find(|s| tests.get(&s.id).is_some_and(Option::is_some))
+            .cloned();
+        let mut report = Vec::new();
+        if a.protocol == Protocol::Vless {
+            for s in &nodes {
+                let status = match tests.remove(&s.id).flatten() {
+                    Some(ms) => format!("HTTPS {ms} мс"),
+                    None => "нет ответа HTTPS".into(),
+                };
+                report.push(format!("{} · {status}", crate::xray::label(s)));
+            }
+        }
+        if next.is_none() {
+            nodes.retain(|s| crate::xray::base_id(&s.id) == s.id);
+            if cfg.vpn_mode != "tun" && a.protocol == Protocol::Vless {
+                let mut jobs = tokio::task::JoinSet::new();
+                for s in nodes.into_iter().take(4) {
+                    jobs.spawn(async move {
+                        let status = endpoint_check(&s.host, s.port).await;
+                        format!("{} · {status}", crate::xray::label(&s))
+                    });
+                }
+                while let Some(Ok(line)) = jobs.join_next().await {
+                    report.push(line)
+                }
+            }
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if current(&g) {
+                g.exit_ip = None;
+                if g.diagnostics.as_ref().is_some_and(|d| d.exit_ip.is_some()) {
+                    g.diagnostics = None;
+                }
+                g.route_status = report;
+            }
             return;
         }
-        if self
-            .http_client
-            .put(format!("http://127.0.0.1:{port}/proxies/proxy"))
-            .json(&serde_json::json!({"name":node_tag(&next.id)}))
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
-        {
+        let Some(next) = next else { return };
+        let switching = next.id != a.id;
+        if switching {
+            if !self
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .auto_failover
+                || !current(&self.inner.lock().unwrap_or_else(|e| e.into_inner()))
             {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if !current(&g) {
-                    return;
-                }
+                return;
+            }
+            if !self
+                .local_client
+                .put(format!("http://127.0.0.1:{port}/proxies/proxy"))
+                .json(&serde_json::json!({"name":node_tag(&next.id)}))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                self.push_toast("Не удалось переключить локальный прокси", true);
+                return;
+            }
+        }
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !current(&g) {
+                return;
+            }
+            if switching {
                 g.active_server_id = Some(next.id.clone());
+                g.diagnostics = None;
                 g.exit_ip = None;
+            }
+            if needs_exit && g.diagnostics.as_ref().is_some_and(|d| d.error.is_some()) {
                 g.diagnostics = None;
             }
-            self.push_log(format!("[VPN] Автопереход на {}", next.name));
-            self.push_toast(format!("Включён резервный профиль {}", next.name), false);
+            g.route_status = report;
+        }
+        if switching {
+            self.push_toast(
+                format!("Включён резерв · {}", crate::xray::label(&next)),
+                false,
+            );
+        }
+        if switching || needs_exit || initial {
             self.refresh_exit_ip(cfg.mixed_port).await;
         }
     }
@@ -901,7 +999,7 @@ impl VpnEngine {
         for srv in servers {
             let id = srv.id.clone();
             let tag = node_tag(&id);
-            let client = self.http_client.clone();
+            let client = self.local_client.clone();
             let sem_c = Arc::clone(&sem);
             handles.push(tokio::spawn(async move {
                 let _permit = sem_c.acquire().await;
@@ -1049,7 +1147,13 @@ impl VpnEngine {
             let wanted = server_id.or_else(|| cfg.selected_server_id.clone());
             let picked = wanted
                 .as_ref()
-                .and_then(|id| guard.servers.iter().find(|s| &s.id == id).cloned())
+                .and_then(|id| {
+                    guard
+                        .servers
+                        .iter()
+                        .find(|s| s.id == crate::xray::base_id(id))
+                        .cloned()
+                })
                 .or_else(|| guard.servers.first().cloned());
             (guard.servers.clone(), picked)
         };
@@ -1067,8 +1171,18 @@ impl VpnEngine {
         // Stop existing session if running
         self.stop_child_only();
 
-        let (mut sb_cfg, mut loaded_ids) = build_singbox_config(&all_servers, &server, &cfg);
-        let xray = match crate::xray::prepare(&mut sb_cfg, &all_servers) {
+        let mut routes = all_servers.clone();
+        routes.extend(crate::xray::variants(&all_servers, &server));
+        let (mut sb_cfg, mut loaded_ids) = build_singbox_config(&routes, &server, &cfg);
+        let xray = match crate::xray::prepare(&mut sb_cfg, &routes).or_else(|err| {
+            if routes.len() == all_servers.len() {
+                return Err(err);
+            }
+            self.push_log(format!("Дополнительные режимы недоступны. {err}"));
+            routes = all_servers.clone();
+            (sb_cfg, loaded_ids) = build_singbox_config(&routes, &server, &cfg);
+            crate::xray::prepare(&mut sb_cfg, &routes)
+        }) {
             Ok(bridge) => bridge,
             Err(error) => {
                 let native: Vec<_> = all_servers
@@ -1115,6 +1229,11 @@ impl VpnEngine {
             guard.vpn_status = VpnStatus::Connecting;
             guard.vpn_error = None;
             guard.active_server_id = Some(server.id.clone());
+            guard.routes = routes
+                .into_iter()
+                .filter(|r| loaded_ids.contains(&r.id))
+                .collect();
+            guard.route_status = vec!["Проверяю подключение…".into()];
             guard.loaded_node_ids = loaded_ids;
             guard.diagnostics = None;
             guard.exit_ip = None;
@@ -1236,7 +1355,7 @@ impl VpnEngine {
 
         let eng = self.clone();
         tokio::spawn(async move {
-            eng.refresh_exit_ip(mixed_port).await;
+            eng.check_routes(true).await;
         });
 
         Ok(())
@@ -1254,6 +1373,9 @@ impl VpnEngine {
         guard.vpn_error = None;
         guard.connected_since = None;
         guard.loaded_node_ids.clear();
+        guard.routes.clear();
+        guard.route_status.clear();
+        guard.active_server_id = None;
         guard.diagnostics = None;
         guard.exit_ip = None;
         guard.download_bps = 0;
@@ -1429,7 +1551,7 @@ impl VpnEngine {
             .clone();
         let nodes = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(a) = g.servers.iter().find(|s| Some(&s.id) == active.as_ref()) else {
+            let Some(a) = g.routes.iter().find(|s| Some(&s.id) == active.as_ref()) else {
                 return vec![];
             };
             if a.protocol != Protocol::Vless
@@ -1438,7 +1560,7 @@ impl VpnEngine {
             {
                 return vec![];
             }
-            g.servers
+            g.routes
                 .iter()
                 .filter(|s| {
                     s.protocol == Protocol::Vless
@@ -1450,32 +1572,22 @@ impl VpnEngine {
                 .collect::<Vec<_>>()
         };
         let direct = async {
-            let mut checks = Vec::new();
+            let mut jobs = Vec::new();
             for s in &nodes {
-                if cfg.vpn_mode == "tun" {
-                    checks.push("TUN");
-                    continue;
-                }
-                let status = match tokio::time::timeout(
-                    Duration::from_secs(3),
-                    tokio::net::lookup_host((s.host.as_str(), s.port)),
-                )
-                .await
-                {
-                    Ok(Ok(mut ips)) => {
-                        if ips.next().is_none() {
-                            "DNS — нет адреса"
-                        } else if tcp_ping_ms(&s.host, s.port).await.is_some() {
-                            "TCP OK"
-                        } else {
-                            "TCP — нет ответа"
-                        }
+                let (host, port, tun) = (s.host.clone(), s.port, cfg.vpn_mode == "tun");
+                jobs.push(tokio::spawn(async move {
+                    if tun {
+                        "TUN"
+                    } else {
+                        endpoint_check(&host, port).await
                     }
-                    _ => "Ошибка DNS",
-                };
-                checks.push(status)
+                }));
             }
-            checks
+            let mut results = Vec::new();
+            for job in jobs {
+                results.push(job.await.unwrap_or("Ошибка TCP"))
+            }
+            results
         };
         let (ports, tests) =
             tokio::join!(direct, self.clash_urltest_batch(cfg.clash_api_port, &nodes));
@@ -1483,13 +1595,7 @@ impl VpnEngine {
             .iter()
             .zip(ports)
             .map(|(s, port)| {
-                let kind = if s.transport.network == "xhttp" {
-                    "XHTTP"
-                } else if s.tls.security == "reality" {
-                    "REALITY"
-                } else {
-                    "VLESS"
-                };
+                let kind = crate::xray::label(s);
                 let result = match tests.get(&s.id).copied().flatten() {
                     Some(n) => format!("HTTPS {n} мс"),
                     None => "HTTPS не прошёл".into(),
@@ -1517,16 +1623,10 @@ impl VpnEngine {
                 cfg.dns_protect,
                 guard.active_server_id.clone(),
                 guard
-                    .servers
+                    .routes
                     .iter()
                     .find(|s| Some(&s.id) == guard.active_server_id.as_ref())
-                    .map(|s| {
-                        if s.transport.network == "xhttp" {
-                            "Xray · XHTTP".to_string()
-                        } else {
-                            format!("sing-box · {} / {}", s.transport.network, s.tls.security)
-                        }
-                    }),
+                    .map(crate::xray::label),
             )
         };
 
@@ -1668,7 +1768,7 @@ impl VpnEngine {
                 tokio::spawn(async move {
                     while !monitor.stop_flag.load(Ordering::Relaxed) {
                         tokio::time::sleep(Duration::from_secs(12)).await;
-                        monitor.check_backup().await;
+                        monitor.check_routes(false).await;
                     }
                 });
                 while !eng.stop_flag.load(Ordering::Relaxed) {
@@ -1761,7 +1861,7 @@ impl VpnEngine {
         }
 
         let url = format!("http://127.0.0.1:{clash_port}/connections");
-        if let Ok(resp) = self.http_client.get(&url).send().await
+        if let Ok(resp) = self.local_client.get(&url).send().await
             && let Ok(parsed) = resp.json::<ClashConnsResp>().await
         {
             let total_down = parsed.download_total.unwrap_or(0);
@@ -1908,6 +2008,26 @@ async fn tcp_ping_batch(servers: &[ServerProfile]) -> HashMap<String, Option<u32
         }
     }
     out
+}
+
+async fn endpoint_check(host: &str, port: u16) -> &'static str {
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(mut ips)) => {
+            if ips.next().is_none() {
+                "Нет адреса DNS"
+            } else if tcp_ping_ms(host, port).await.is_some() {
+                "TCP OK"
+            } else {
+                "TCP — нет ответа"
+            }
+        }
+        _ => "Ошибка DNS",
+    }
 }
 
 async fn tcp_ping_ms(host: &str, port: u16) -> Option<u32> {
@@ -2265,6 +2385,44 @@ async fn live_pair() {
             b.warp, b.error, b.speed_dl_mbps
         );
         engine.disconnect();
+        // Force a DNS failure for the primary, keeping its TLS name intact.
+        let mut broken = profiles.clone();
+        broken[0].host = "missing.invalid".into();
+        engine.inner.lock().unwrap().servers = broken;
+        engine
+            .connect(Some(profiles[0].id.clone()))
+            .await
+            .map_err(|_| "dns test")?;
+        let (api, mixed) = {
+            let cfg = engine.config.read().unwrap();
+            (cfg.clash_api_port, cfg.mixed_port)
+        };
+        let mut extra_ok = true;
+        {
+            let _lock = engine.route_lock.lock().await;
+            for (base, suffix) in [(0, "_http1"), (1, "_xr")] {
+                let target = node_tag(&format!("{}{suffix}", profiles[base].id));
+                let selected = engine
+                    .local_client
+                    .put(format!("http://127.0.0.1:{api}/proxies/proxy"))
+                    .json(&serde_json::json!({"name":target}))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success());
+                let client = reqwest::Client::builder()
+                    .proxy(Proxy::all(format!("http://127.0.0.1:{mixed}")).unwrap())
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap();
+                let ok = selected
+                    && trace(&client)
+                        .await
+                        .is_some_and(|(_, warp, _)| warp.as_deref() == Some("on"));
+                println!("switched {suffix} WARP={ok}");
+                extra_ok &= ok;
+            }
+        }
+        engine.disconnect();
         profiles[1].host = "127.0.0.1".into();
         profiles[1].port = free();
         engine.inner.lock().unwrap().servers = profiles.clone();
@@ -2272,13 +2430,14 @@ async fn live_pair() {
             .connect(Some(profiles[1].id.clone()))
             .await
             .map_err(|_| "reverse")?;
-        engine.check_backup().await;
+        engine.check_routes(true).await;
         let reverse =
             engine.inner.lock().unwrap().active_server_id.as_ref() == Some(&profiles[0].id);
         println!("switched back={reverse}");
         Ok::<_, &str>(
             reverse
-                && d.paths.len() == 2
+                && extra_ok
+                && d.paths.len() == 4
                 && d.paths.iter().all(|s| s.contains(" мс"))
                 && b.paths[0].contains("не прошёл")
                 && b.paths[1].contains(" мс")

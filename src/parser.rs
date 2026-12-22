@@ -53,7 +53,10 @@ pub fn parse_import_text(
 
     let mut out = Vec::new();
     for raw_line in expanded.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.trim().trim_start_matches('\u{feff}').trim();
+        let line=if line.starts_with('<') && line.ends_with('>'){
+            &line[1..line.len()-1]
+        }else{line};
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -79,6 +82,11 @@ fn looks_like_uri_list(s: &str) -> bool {
 pub fn parse_single_uri(raw: &str) -> Result<ServerProfile, String> {
     let line = raw.trim();
     let lower = line.to_ascii_lowercase();
+    let cleaned;
+    let line=if lower.starts_with("vless://") {
+        cleaned=line.replace("&amp;", "&").replace(['\u{200b}','\u{feff}'],"");
+        cleaned.as_str()
+    }else{line};
     let mut profile = if lower.starts_with("vless://") {
         parse_vless(line)?
     } else if lower.starts_with("vmess://") {
@@ -853,6 +861,14 @@ mod tests {
         assert_eq!(p.tls.security, "reality");
         assert_eq!(p.tls.reality_public_key.as_deref(), Some("publickey123"));
         assert_eq!(p.flow.as_deref(), Some("xtls-rprx-vision"));
+    }
+
+    #[test]
+    fn accepts_chat_wrapped_vless() {
+        let rows=parse_import_text("\u{feff}<vless://11111111-2222-3333-4444-555555555555@example.com:443?type=xhttp&amp;security=tls&amp;mode=packet-up#Test>",None,None);
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].tls.security,"tls");
+        assert_eq!(rows[0].transport.mode.as_deref(),Some("packet-up"));
     }
 
     #[test]

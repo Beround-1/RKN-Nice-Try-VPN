@@ -585,10 +585,11 @@
     const subEl = $("heroStatusSub");
     const btnConn = $("btnHeroConnect");
     if (st === "connected") {
-      if (titleEl) titleEl.textContent = appState.exit_ip ? "Выход проверен" : "Выход не подтверждён";
+      if (titleEl) titleEl.textContent = appState.exit_ip ? "Выход проверен" :
+        appState.route_status?.[0] === "Проверяю подключение…" ? "Проверка подключения" : "Выход не подтверждён";
       if (subEl) {
         subEl.textContent = appState.active_server
-          ? `${appState.active_server.name} (${appState.active_server.protocol.toUpperCase()})`
+          ? `${appState.active_server.name} (${appState.active_route || appState.active_server.protocol.toUpperCase()})`
           : "Encrypted";
       }
       if (btnConn) btnConn.textContent = t("disconnect_btn");
@@ -681,6 +682,16 @@
       return;
     }
     const d = appState.diagnostics;
+    if (!d && appState.vpn_status === "connected" && appState.route_status?.length) {
+      el.classList.remove("hidden");
+      const lines = appState.route_status;
+      const tcpFailed = lines.some(x => x.includes("TCP —") || x.includes("Ошибка DNS"));
+      const message = tcpFailed ? "Повторите подключение через точку доступа телефона." :
+        lines.some(x => x.includes("TCP OK")) ? "Порт доступен, но HTTPS через VPN не прошёл. Проверьте ключи и время Windows." : "";
+      el.innerHTML = lines.map(line => '<div class="diag-metric"><strong>' + escHtml(line) + '</strong></div>').join("") +
+        (message ? '<div class="tile-sub">' + escHtml(message) + '</div>' : "");
+      return;
+    }
     if (!d) {
       el.classList.add("hidden");
       return;
@@ -1029,7 +1040,8 @@
     const installUpdate = () => {
       if (appState?.core?.is_admin) {
         $("githubStatus").textContent = "Запустите клиент без прав администратора или скачайте установщик в разделе «Релизы GitHub».";
-        showLocalToast("Для обновления перезапустите клиент без прав администратора", true);
+        showLocalToast("Для обновления откроется страница GitHub", false);
+        $("openGithub")?.click();
         return;
       }
       ipc("install_update");

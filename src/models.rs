@@ -255,6 +255,8 @@ pub struct StateSnapshot {
     pub vpn_error: Option<String>,
     pub connected_since: Option<u64>,
     pub active_server: Option<ServerProfile>,
+    pub route_status: Vec<String>,
+    pub active_route: Option<String>,
     pub exit_ip: Option<ExitIpInfo>,
     pub download_bps: u64,
     pub upload_bps: u64,
