@@ -39,6 +39,7 @@ pub enum UserEvent {
     ConnectFastest,
     ToggleVpnMode,
     ElevateAdmin,
+    InstallUpdate,
     SetDropOverlay(bool),
 }
 
@@ -94,6 +95,9 @@ pub fn run_app(
                 }
                 "apply_visuals" => {
                     let _ = ipc_proxy.send_event(UserEvent::ApplyThemeAndGlass);
+                }
+                "install_update" => {
+                    let _=ipc_proxy.send_event(UserEvent::InstallUpdate);
                 }
                 "elevate_admin" => {
                     let _ = ipc_proxy.send_event(UserEvent::ElevateAdmin);
@@ -173,6 +177,7 @@ pub fn run_app(
         });
     }
 
+    let update_proxy=proxy.clone();
     let mut tray = Some(SystemTray::new(proxy, Arc::clone(&config), engine.clone()));
     let main_id = main_window.id();
     let mut drop_overlay_shown = false;
@@ -312,6 +317,17 @@ pub fn run_app(
                         guard.vpn_mode.clone()
                     };
                     engine.push_toast(format!("Режим изменён: {new_mode}"), false);
+                }
+                UserEvent::InstallUpdate => {
+                    let eng=engine.clone();
+                    let events=update_proxy.clone();
+                    runtime.spawn(async move {
+                        match crate::updater::install(&eng).await {
+                            Ok(true)=>{let _=events.send_event(UserEvent::QuitApp);}
+                            Ok(false)=>{}
+                            Err(e)=>eng.push_toast(e.to_string(),true),
+                        }
+                    });
                 }
                 UserEvent::ElevateAdmin => {
                     engine.shutdown();

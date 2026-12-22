@@ -46,9 +46,9 @@ fn main() -> anyhow::Result<()> {
 
     let upd_slot = Arc::clone(&update_info);
     runtime.spawn(async move {
-        if let Some(info) = updater::check_latest_release().await {
-            let mut guard = upd_slot.write().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(info);
+        loop {
+            let _=updater::check(&upd_slot).await;
+            tokio::time::sleep(std::time::Duration::from_secs(6*3600)).await;
         }
     });
 

@@ -79,6 +79,7 @@ pub async fn start_server(
         .route("/api/vpn/pick-app-exe", post(pick_app_exe))
         .route("/api/vpn/logs/clear", post(clear_logs))
         .route("/api/bandwidth/reset", post(reset_bandwidth))
+        .route("/api/update/check",post(check_update))
         .route("/api/actions/copy-text", post(copy_text))
         .route("/api/actions/open-core-dir", post(open_core_dir))
         .route("/api/actions/open-url", post(open_external_url))
@@ -126,6 +127,14 @@ impl ActionResp {
                 visuals_changed: None,
             }),
         )
+    }
+}
+
+async fn check_update(State(state): State<ServerState>) -> (StatusCode,Json<ActionResp>){
+    match crate::updater::check(&state.update_info).await {
+        Ok(true)=>ActionResp::ok_msg("Обновление доступно"),
+        Ok(false)=>ActionResp::ok_msg("Установлена актуальная версия"),
+        Err(_)=>ActionResp::err(StatusCode::BAD_GATEWAY,"Не удалось проверить релиз GitHub. Проверьте подключение."),
     }
 }
 

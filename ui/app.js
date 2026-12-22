@@ -512,6 +512,8 @@
     if ($("serverSortSelect")) $("serverSortSelect").value = cfg.sort_mode || "default";
 
     // Update banner
+    $("installGithub")?.classList.toggle("hidden", !appState.update_available);
+    if (appState.update_available) $("installGithub").textContent = "Обновить до " + appState.update_available.latest_version;
     const updBtn = $("btnUpdateBanner");
     if (updBtn) {
       if (appState.update_available) {
@@ -1024,10 +1026,28 @@
     $("btnWinMax")?.addEventListener("click", () => ipc("toggle_maximize"));
     $("btnWinClose")?.addEventListener("click", () => ipc("close"));
     $("btnElevateAdmin")?.addEventListener("click", () => ipc("elevate_admin"));
-    $("btnUpdateBanner")?.addEventListener("click", () => {
-      if (appState?.update_available?.release_url) {
-        api("/api/actions/open-url", "POST", { url: appState.update_available.release_url });
+    const installUpdate = () => {
+      if (appState?.core?.is_admin) {
+        $("githubStatus").textContent = "Запустите клиент без прав администратора или скачайте установщик в разделе «Релизы GitHub».";
+        showLocalToast("Для обновления перезапустите клиент без прав администратора", true);
+        return;
       }
+      ipc("install_update");
+    };
+    $("btnUpdateBanner")?.addEventListener("click", installUpdate);
+    $("installGithub")?.addEventListener("click", installUpdate);
+    $("openGithub")?.addEventListener("click", () => api("/api/actions/open-url","POST",{url:"https://github.com/Beround-1/RKN-Nice-Try-VPN/releases/latest"}));
+    $("checkGithub")?.addEventListener("click", async () => {
+      const button = $("checkGithub");
+      button.disabled = true;
+      $("githubStatus").textContent = "Проверяем GitHub…";
+      try {
+        const result=await api("/api/update/check","POST");
+        $("githubStatus").textContent=result.message || "GitHub не ответил";
+        await refreshState();
+      } catch {
+        $("githubStatus").textContent="Ошибка проверки обновлений";
+      } finally { button.disabled=false; }
     });
     $("btnDiagnostics")?.addEventListener("click", async () => {
       if ($("diagnosticsStrip")) {
