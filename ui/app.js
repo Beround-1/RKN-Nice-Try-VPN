@@ -1125,7 +1125,7 @@
   }
 
   let catalog=null,catalogBusy=false,lastCatalog="";
-  const publicFilters=["countryFilter","protocolFilter","speedFilter","serviceFilter","sortPublic"];
+  const publicFilters=["countryFilter","protocolFilter","speedFilter","serviceFilter","sortPublic","networkFilter"];
   function renderFree(){
     const c=catalog;
     if(!c)return;
@@ -1133,13 +1133,18 @@
     $("catalogToggle").disabled=catalogBusy||!!active;
     display("catalogToggle",c.enabled?"Отключить каталог":"Включить каталог");
     $("catalogPanel").classList.toggle("hidden",!c.enabled);
+    $("catalogExpand").classList.toggle("hidden",!c.enabled||c.expanded);
+    $("catalogExpand").disabled=catalogBusy||!!active;
     if(!c.enabled){$("publicResults").replaceChildren();lastCatalog="";return}
     const delay=Math.max(0,(c.started||0)+120-Math.floor(Date.now()/1000));
     $("catalogRefresh").disabled=c.busy||catalogBusy||delay>0;
     display("catalogRefresh",c.busy?"Проверка…":delay?"Повтор через "+delay+" с":"Проверить сейчас");
     const fmt=t=>new Date(t*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+    $("catalogProgress").classList.toggle("hidden",!c.busy);
+    if(c.total){$("catalogProgress").max=c.total;$("catalogProgress").value=c.done;}
+    else $("catalogProgress").removeAttribute("value");
     display("catalogCount",c.busy?(c.total?"Проверено "+c.done+" из "+c.total:"Получаем списки…"):"Доступно "+c.rows.length+" · проверено "+c.done);
-    display("catalogDetail",[c.error,c.found?"Источников "+c.feeds+"/2 · записей "+c.found+" · подходят "+c.eligible:"",c.last?"Проверка "+fmt(c.last):"",c.next&&!c.busy?"Далее "+fmt(c.next):""].filter(Boolean).join("  ·  "));
+    display("catalogDetail",[c.error,c.found?"Источников "+c.feeds+"/"+c.sources+" · записей "+c.found+" · подходят "+c.eligible:"",c.expanded?"Авто · 15 мин":"Авто · 3 ч",c.last?"Проверка "+fmt(c.last):"",c.next&&!c.busy?"Далее "+fmt(c.next):""].filter(Boolean).join("  ·  "));
     const key=JSON.stringify([c.rows,c.busy,appState?.vpn_status,appState?.active_server?.id,publicFilters.map(id=>$(id).value)]);
     if(lastCatalog===key)return;
     lastCatalog=key;
@@ -1149,16 +1154,18 @@
       el.replaceChildren(new Option(label,""),...values.map(v=>new Option(field==="country"?country(v):v,v)));
       if(values.includes(old))el.value=old;
     }
-    const [co,proto,speed,service,sort]=publicFilters.map(id=>$(id).value);
-    const rows=c.rows.filter(r=>(!co||r.country===co)&&(!proto||r.protocol===proto)&&(r.kbps||0)>=Number(speed)&&(!service||r[service]));
+    const [co,proto,speed,service,sort,network]=publicFilters.map(id=>$(id).value);
+    const transport=r=>["TUIC","Hysteria2"].includes(r.protocol)?"udp":"tcp";
+    const rows=c.rows.filter(r=>(!network||transport(r)===network)&&(!co||r.country===co)&&(!proto||r.protocol===proto)&&(r.kbps||0)>=Number(speed)&&(!service||r[service]));
     rows.sort((a,b)=>sort==="ms"?a.ms-b.ms:(b[sort]||0)-(a[sort]||0)||a.ms-b.ms);
+    display("publicSummary","Прошли проверку на этом ПК · "+rows.length+" из "+c.rows.length);
     const list=$("publicResults");list.replaceChildren();
     if(!rows.length){list.textContent=c.busy?"Ждём результатов проверки…":c.rows.length?"Нет совпадений. Измените фильтры.":"Нет проверенных серверов.";return;}
     for(const r of rows){
       const el=document.createElement("section");el.className="free-row";
       const isActive=appState?.active_server?.id===r.id;
       const tags=[["youtube","YouTube"],["discord","Discord"],["google","Google"]].map(([k,v])=>'<span class="'+(r[k]?"passed":"")+'">'+(r[k]?"✓ ":"— ")+v+'</span>').join("");
-      el.innerHTML='<div><strong>'+escHtml(country(r.country))+' · '+escHtml(r.protocol)+'</strong><div class="server-sub">'+(r.source?"NodesRadar":"Splate")+' · '+escHtml(r.id.slice(-5))+'</div></div><div><strong>'+r.ms+' мс</strong><div class="server-sub">'+(r.kbps==null?"Нет замера":(r.kbps/1000).toFixed(1)+" Мбит/с")+'</div></div><div><strong>'+r.rating+'%</strong><div class="server-sub">Замеров '+r.samples+'</div></div><button class="ghost-btn small"></button><div class="free-tags">'+tags+'</div>';
+      el.innerHTML='<div><strong>'+escHtml(country(r.country))+' · '+escHtml(r.protocol)+'</strong><div class="server-sub">'+escHtml(r.source)+" · "+transport(r).toUpperCase()+" · "+fmt(r.checked)+' · '+escHtml(r.id.slice(-5))+'</div></div><div><strong>'+r.ms+' мс</strong><div class="server-sub">'+(r.kbps==null?"Нет замера":(r.kbps/1000).toFixed(1)+" Мбит/с")+'</div></div><div><strong>'+r.rating+'%</strong><div class="server-sub">Замеров '+r.samples+'</div></div><button class="ghost-btn small"></button><div class="free-tags">'+tags+'</div>';
       const button=el.querySelector("button");
       button.textContent=isActive?"Отключить":"Подключить";
       button.disabled=catalogBusy||(!isActive&&appState?.vpn_status!=="disconnected");
@@ -1184,10 +1191,12 @@
   }
   function bindFree(){
     $("openFreeReserve").onclick=()=>switchView("catalog");
-    $("catalogToggle").onclick=()=>{
-      if(catalog?.enabled)return catalogAction("disable");
-      if(window.confirm("Разрешить загрузку публичных подписок и фоновые тесты сторонних узлов каждые 3 часа? Они могут видеть ваш IP. Личные ключи не передаются. Для подключения будет отдельное подтверждение."))catalogAction("enable",{confirm:true});
+    const enableExpanded=()=>{
+      if(window.confirm("Разрешить загрузку 8 публичных подписок и проверки до 24 адресов каждые 15 минут и при смене сети? Расходуется трафик. Они могут видеть ваш IP. Личные ключи не передаются. Для подключения будет отдельное подтверждение."))catalogAction("enable",{confirm:true});
     };
+    $("catalogToggle").onclick=()=>catalog?.enabled?catalogAction("disable"):enableExpanded();
+    $("catalogExpand").onclick=enableExpanded;
+    $("clearPublic").onclick=()=>{for(const id of publicFilters)$(id).selectedIndex=0;renderFree()};
     $("catalogRefresh").onclick=()=>catalogAction("refresh");
     for(const id of publicFilters)$(id).onchange=renderFree;
     setInterval(()=>{if(currentView==="catalog")catalogAction("status")},2500);

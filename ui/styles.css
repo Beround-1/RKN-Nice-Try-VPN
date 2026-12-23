@@ -678,3 +678,7 @@ body.is-maximized .resize-edge, body.is-maximized .resize-corner { display: none
 .free-tags .passed {color:var(--accent)}
 .free-row button:disabled {opacity:.55;cursor:not-allowed}
 @media(max-width:760px){.free-row{grid-template-columns:1fr auto}.free-tags{gap:6px}}
+
+#catalogProgress {width:100%;height:6px;accent-color:#30caba;margin:8px 0}
+#publicSummary {font-size:13px}
+#publicResults {margin-top:10px}

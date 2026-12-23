@@ -1495,7 +1495,9 @@ impl VpnEngine {
         }
 
         if cfg.auto_failover && server_id.is_none() && !cfg!(test) {
-            let _ = tokio::task::spawn_blocking(crate::care::network).await;
+            if tokio::task::spawn_blocking(crate::care::network).await.unwrap_or(false) {
+                crate::free::network_changed();
+            }
         }
         let auto_route = if server_id.is_none() && cfg.auto_failover {
             crate::care::preferred()
@@ -2193,6 +2195,7 @@ impl VpnEngine {
                             false
                         };
                         poll = poll.wrapping_add(1);
+                        if changed { crate::free::network_changed(); }
                         if wake || changed {
                             let mut g = monitor.inner.lock().unwrap_or_else(|e| e.into_inner());
                             if g.vpn_status == VpnStatus::Connected {

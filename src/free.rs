@@ -21,15 +21,46 @@ use tokio::{
     process::Command,
     time::{sleep, timeout},
 };
-const SOURCES: [&str; 2] = [
-    "https://raw.githubusercontent.com/splatedk-web/vless-splate-configs-country/refs/heads/main/subscriptions/vless.txt",
-    "https://radarhub.top/v2ray.txt",
+const SOURCES: &[(&str, &str)] = &[
+    (
+        "Splate",
+        "https://raw.githubusercontent.com/splatedk-web/vless-splate-configs-country/refs/heads/main/subscriptions/vless.txt",
+    ),
+    ("NodesRadar", "https://radarhub.top/v2ray.txt"),
+    (
+        "3inker",
+        "https://raw.githubusercontent.com/3inker/v2ray-subscription/main/subs/all_not_ru.txt",
+    ),
+    (
+        "Imnocrew",
+        "https://raw.githubusercontent.com/imnocrew/vpn-configs/master/top200.txt",
+    ),
+    (
+        "IgaReck",
+        "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
+    ),
+    (
+        "Zieng2",
+        "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
+    ),
+    (
+        "3inker RU",
+        "https://raw.githubusercontent.com/3inker/v2ray-subscription/main/subs/all_ru.txt",
+    ),
+    (
+        "IgaReck SS",
+        "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_SS+All_RUS.txt",
+    ),
 ];
 const PERIOD: u64 = 3 * 3600;
-const LIMIT: usize = 12;
+const FAST: u64 = 15 * 60;
+const LIMIT: usize = 24;
+const MAX_ROWS: usize = 60;
 #[derive(Default, Serialize, Deserialize)]
 struct Stats {
     enabled: bool,
+    #[serde(default)]
+    expanded: bool,
     scores: BTreeMap<String, Vec<bool>>,
     cursor: usize,
 }
@@ -43,6 +74,7 @@ struct Entry {
     discord: bool,
     google: bool,
     source: usize,
+    checked: u64,
 }
 #[derive(Default)]
 struct Catalog {
@@ -107,6 +139,8 @@ fn candidate(line: &str) -> Option<ServerProfile> {
     if line.len() > 3072
         || ![
             "ss://",
+            "vmess://",
+            "tuic://",
             "vless://",
             "trojan://",
             "hysteria2://",
@@ -145,7 +179,10 @@ fn candidate(line: &str) -> Option<ServerProfile> {
             || !s.tls.enabled
             || !matches!(s.tls.security.as_str(), "tls" | "reality")
             || !s.tls.server_name.as_deref().is_some_and(host)
-            || !matches!(s.transport.network.as_str(), "tcp" | "ws" | "grpc" | "")
+            || !matches!(
+                s.transport.network.as_str(),
+                "tcp" | "ws" | "grpc" | "httpupgrade" | ""
+            )
             || s.transport.host.as_deref().is_some_and(|v| !host(v))
             || s.transport
                 .path
@@ -166,12 +203,38 @@ fn candidate(line: &str) -> Option<ServerProfile> {
         {
             return None;
         }
-        if s.protocol == Protocol::Vless
-            && (s.credential.len() != 36
-                || !s
-                    .credential
-                    .bytes()
-                    .all(|c| c.is_ascii_hexdigit() || c == b'-'))
+        let uuid = |id: &str| {
+            id.len() == 36
+                && id.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                })
+        };
+        if matches!(s.protocol, Protocol::Vless | Protocol::Vmess) && !uuid(&s.credential) {
+            return None;
+        }
+        if s.protocol == Protocol::Vmess
+            && (s.alter_id != 0
+                || !matches!(
+                    s.method.as_deref(),
+                    Some("auto" | "aes-128-gcm" | "chacha20-poly1305")
+                ))
+        {
+            return None;
+        }
+        if s.protocol == Protocol::Tuic
+            && (!s
+                .credential
+                .split_once(':')
+                .is_some_and(|(id, p)| uuid(id) && !p.is_empty())
+                || !matches!(
+                    s.congestion_control.as_deref(),
+                    Some("bbr" | "cubic" | "new_reno")
+                )
+                || !matches!(s.udp_relay_mode.as_deref(), Some("native" | "quic")))
         {
             return None;
         }
@@ -327,6 +390,7 @@ async fn check(mut node: ServerProfile, source: usize) -> Option<Entry> {
         discord,
         google,
         source,
+        checked: care::now(),
     })
 }
 
@@ -336,46 +400,84 @@ fn score(history: &[bool]) -> u64 {
 fn live(c: &Catalog) -> bool {
     c.stats.enabled && c.at > 0 && care::now().saturating_sub(c.at) < PERIOD * 2
 }
+fn fresh(c: &Catalog, e: &Entry) -> bool {
+    let ttl = if c.stats.expanded { 3600 } else { PERIOD * 2 };
+    care::now().saturating_sub(e.checked) < ttl
+}
 pub fn selection(id: &str) -> Option<(Vec<ServerProfile>, ServerProfile)> {
     let c = lock();
     if !live(&c) {
         return None;
     }
-    let s = c.entries.iter().find(|e| e.node.id == id)?.node.clone();
-    Some((c.entries.iter().map(|e| e.node.clone()).collect(), s))
+    let s = c
+        .entries
+        .iter()
+        .find(|e| e.node.id == id && fresh(&c, e))?
+        .node
+        .clone();
+    let mut group = vec![s.clone()];
+    group.extend(
+        c.entries
+            .iter()
+            .filter(|e| e.node.id != id && fresh(&c, e))
+            .take(7)
+            .map(|e| e.node.clone()),
+    );
+    Some((group, s))
 }
 pub fn status() -> Value {
     let c = lock();
     let mut rows = vec![];
     if live(&c) {
-        for e in &c.entries {
+        for e in c.entries.iter().filter(|e| fresh(&c, e)) {
             let history = c
                 .stats
                 .scores
                 .get(&e.node.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            rows.push(json!({"id":e.node.id,"country":e.country,"protocol":e.node.protocol.label(),"ms":e.ms,"kbps":e.speed,"youtube":e.youtube,"discord":e.discord,"google":e.google,"source":e.source,"rating":score(history),"samples":history.len()}))
+            rows.push(json!({"id":e.node.id,"country":e.country,"protocol":e.node.protocol.label(),"ms":e.ms,"kbps":e.speed,"youtube":e.youtube,"discord":e.discord,"google":e.google,"source":SOURCES[e.source].0,"checked":e.checked,"rating":score(history),"samples":history.len()}))
         }
     }
-    json!({"enabled":c.stats.enabled,"started":c.started,"busy":c.busy,"last":c.at,"next":c.next,"error":c.error,"found":c.found,"eligible":c.eligible,"done":c.done,"total":c.total,"feeds":c.feeds,"rows":rows})
+    json!({"enabled":c.stats.enabled,"expanded":c.stats.expanded,"sources":if c.stats.expanded { SOURCES.len() } else { 2 },"started":c.started,"busy":c.busy,"last":c.at,"next":c.next,"error":c.error,"found":c.found,"eligible":c.eligible,"done":c.done,"total":c.total,"feeds":c.feeds,"rows":rows})
 }
-pub fn toggle(enable: bool) -> bool {
-    let mut c = lock();
-    if c.stats.enabled == enable {
-        return true;
-    }
-    c.stats.enabled = enable;
-    if !persist(&c.stats) {
-        c.stats.enabled = !enable;
-        return false;
-    }
+fn invalidate(c: &mut Catalog) {
     c.generation = c.generation.wrapping_add(1);
     c.busy = false;
     c.entries.clear();
     c.next = 0;
+    c.started = 0;
     c.at = 0;
+    c.done = 0;
+    c.total = 0;
+    c.found = 0;
+    c.eligible = 0;
+    c.feeds = 0;
     c.error.clear();
+}
+pub fn network_changed() {
+    {
+        let mut c = lock();
+        if !c.stats.enabled || !c.stats.expanded {
+            return;
+        }
+        invalidate(&mut c);
+    }
+    schedule(false);
+}
+pub fn toggle(enable: bool) -> bool {
+    let mut c = lock();
+    let previous = (c.stats.enabled, c.stats.expanded);
+    if previous == (enable, enable) {
+        return true;
+    }
+    c.stats.enabled = enable;
+    c.stats.expanded = enable;
+    if !persist(&c.stats) {
+        (c.stats.enabled, c.stats.expanded) = previous;
+        return false;
+    }
+    invalidate(&mut c);
     true
 }
 pub fn schedule(manual: bool) {
@@ -384,7 +486,7 @@ pub fn schedule(manual: bool) {
         let now = care::now();
         if !c.stats.enabled
             || c.busy
-            || now.saturating_sub(c.started) < 120
+            || (manual && now.saturating_sub(c.started) < 120)
             || (!manual && now < c.next)
         {
             return;
@@ -416,20 +518,28 @@ pub fn schedule(manual: bool) {
 async fn refresh(generation: u64) -> Option<()> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("RKN-Nice-Try-VPN/1.6")
+        .user_agent("RKN-Nice-Try-VPN/1.7")
         .timeout(Duration::from_secs(12))
         .build()
         .ok()?;
     let mut feeds = vec![];
     let mut found = 0;
-    for (i, url) in SOURCES.iter().enumerate() {
+    let expanded = lock().stats.expanded;
+    let sources = if expanded { SOURCES } else { &SOURCES[..2] };
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, &(_, url)) in sources.iter().enumerate() {
+        let client = client.clone();
+        tasks.spawn(async move {
+            let raw = read(&client, url, 2_000_000).await?;
+            let body = String::from_utf8(raw).ok()?;
+            Some((i, collect(&body)))
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
         if lock().generation != generation {
             return None;
         }
-        if let Some(raw) = read(&client, url, 2_000_000).await
-            && let Ok(body) = String::from_utf8(raw)
-        {
-            let (n, mut list) = collect(&body);
+        if let Ok(Some((i, (n, mut list)))) = result {
             found += n;
             if !list.is_empty() {
                 list.reverse();
@@ -437,6 +547,7 @@ async fn refresh(generation: u64) -> Option<()> {
             }
         }
     }
+    feeds.sort_by_key(|(i, _)| *i);
     let mut seen = HashSet::new();
     let mut all = vec![];
     loop {
@@ -465,27 +576,39 @@ async fn refresh(generation: u64) -> Option<()> {
         c.found = found;
         c.feeds = feeds.len();
         c.eligible = all.len();
+        let limit = if expanded { LIMIT } else { 12 };
         let offset = c.stats.cursor % all.len();
         all.rotate_left(offset);
         let mut endpoints = HashSet::new();
-        for e in c.entries.iter().take(LIMIT / 2) {
+        let mut old = c.entries.clone();
+        old.sort_by_key(|e| e.checked);
+        for e in old.iter().take(limit / 3) {
             if let Some(pair) = all.iter().find(|(s, _)| s.id == e.node.id)
                 && endpoints.insert(pair.0.host.clone())
             {
-                batch.push(pair.clone())
+                batch.push(pair.clone());
             }
         }
+        let mut advanced = 0;
         for (s, i) in all {
-            if batch.len() >= LIMIT {
+            if batch.len() >= limit {
                 break;
             }
+            advanced += 1;
             if endpoints.insert(s.host.clone()) {
-                batch.push((s, i))
+                batch.push((s, i));
             }
         }
+        c.stats.cursor = (offset + advanced) % c.eligible;
         c.total = batch.len();
+        let valid: HashSet<_> = feeds.iter().map(|(i, _)| *i).collect();
+        let now = care::now();
+        c.entries.retain(|e| {
+            expanded
+                && now.saturating_sub(e.checked) < 3600
+                && (!valid.contains(&e.source) || seen.contains(&e.node.id))
+        });
     }
-    let mut good = vec![];
     for pair in batch.chunks(2) {
         let mut tasks = tokio::task::JoinSet::new();
         for (s, i) in pair.iter().cloned() {
@@ -507,8 +630,14 @@ async fn refresh(generation: u64) -> Option<()> {
                   let (id,value)=item?.ok()?;
                   let mut c=lock();if c.generation!=generation{return None}
                   c.done+=1;
-                  let h=c.stats.scores.entry(id).or_default();h.push(value.is_some());if h.len()>10{h.remove(0);}
-                  if let Some(entry)=value{good.push(entry)}
+                  let h=c.stats.scores.entry(id.clone()).or_default();h.push(value.is_some());if h.len()>10{h.remove(0);}
+                  c.entries.retain(|e| e.node.id != id);
+                  if let Some(entry)=value {
+                      c.entries.retain(|e| e.node.host != entry.node.host);
+                      c.entries.insert(0,entry);
+                      c.entries.truncate(MAX_ROWS);
+                      c.at=care::now();
+                  }
               }
               _=sleep(Duration::from_millis(300))=>{if lock().generation!=generation{return None}}
             }
@@ -518,12 +647,25 @@ async fn refresh(generation: u64) -> Option<()> {
     if c.generation != generation {
         return None;
     }
-    good.sort_by_key(|e| (std::cmp::Reverse(score(&c.stats.scores[&e.node.id])), e.ms));
-    c.entries = good;
+    let Catalog { entries, stats, .. } = &mut *c;
+    entries.sort_by_key(|e| {
+        (
+            std::cmp::Reverse(score(
+                stats
+                    .scores
+                    .get(&e.node.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            )),
+            e.ms,
+        )
+    });
+    for e in entries.iter() {
+        seen.insert(e.node.id.clone());
+    }
+    stats.scores.retain(|k, _| seen.contains(k));
     c.at = care::now();
-    c.next = c.at + PERIOD;
-    c.stats.cursor = c.stats.cursor.wrapping_add(LIMIT);
-    c.stats.scores.retain(|k, _| seen.contains(k));
+    c.next = c.at + if expanded { FAST } else { PERIOD };
     if c.entries.is_empty() {
         c.error = "Нет узлов, прошедших проверку HTTPS. Личные подключения не изменены.".into()
     }
@@ -534,6 +676,46 @@ async fn refresh(generation: u64) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_expiry_and_network_change() {
+        let mut c = Catalog::default();
+        c.stats.enabled = true;
+        c.stats.expanded = true;
+        c.at = care::now();
+        let mut e = Entry {
+            node: candidate("trojan://test@1.1.1.1:443").unwrap(),
+            country: "DE".into(),
+            ms: 100,
+            speed: None,
+            youtube: true,
+            discord: false,
+            google: true,
+            source: 0,
+            checked: c.at,
+        };
+        assert!(fresh(&c, &e));
+        e.checked -= 3600;
+        assert!(!fresh(&c, &e));
+        c.entries.push(e);
+        c.busy = true;
+        invalidate(&mut c);
+        assert!(!live(&c) && !c.busy && c.entries.is_empty() && c.generation == 1);
+        let legacy: Stats =
+            serde_json::from_str(r#"{"enabled":true,"scores":{},"cursor":0}"#).unwrap();
+        assert!(!legacy.expanded);
+    }
+    #[test]
+    fn extra_public_protocols() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let msg = r#"{"add":"1.1.1.1","port":"443","id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","aid":"0","net":"ws","tls":"tls","sni":"example.com"}"#;
+        let vm = |s: &str| candidate(&format!("vmess://{}", STANDARD.encode(s)));
+        assert!(vm(msg).is_some());
+        assert!(vm(&msg.replace("tls", "none")).is_none());
+        let tuic = "tuic://11111111-1111-1111-1111-111111111111:demo@1.1.1.1:443?sni=example.com";
+        assert!(candidate(tuic).is_some());
+        assert!(candidate(&tuic.replace(":demo", "")).is_none());
+        assert!(candidate(&format!("{tuic}&allowInsecure=1")).is_none());
+    }
     #[test]
     fn restrictions() {
         assert_eq!(score(&[false, true, true, true]), 75);

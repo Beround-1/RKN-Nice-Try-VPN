@@ -1,6 +1,6 @@
 [package]
 name = "aether-vpn"
-version = "1.6.1"
+version = "1.7.0"
 edition = "2024"
 description = "RKN, Nice Try VPN — Cosmic Glass Multi-Protocol VPN Client powered by sing-box"
 license = "MIT"

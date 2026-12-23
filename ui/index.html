@@ -176,22 +176,26 @@
               <div class="glass-panel public-intro">
                 <strong>Личный VPN остаётся основным</strong>
                 <p>Публичные узлы обслуживают посторонние люди. Они могут видеть адрес подключения, направления трафика и незашифрованные данные. Не используйте их для входа в важные аккаунты.</p>
-                <p>Источники — Splate и NodesRadar. Проверка до 12 адресов каждые 3 часа. Запросы каталога и тестов могут раскрывать ваш IP. Подключение только по вашему выбору.</p>
+                <p>Тесты идут с этого компьютера. Для проверки из своей сети отключите другие VPN. Страна в списке показывает, где находится выход. Личные ключи хранятся отдельно.</p>
               </div>
               <button id="freeExit" class="ghost-btn small hidden">Отключить текущее соединение</button>
+              <button id="catalogExpand" class="ghost-btn small hidden">Включить 8 подписок и проверку каждые 15 минут</button>
               <div id="catalogPanel" class="hidden">
                 <div class="public-tools">
                   <strong id="catalogCount"></strong>
                   <button id="catalogRefresh" class="ghost-btn small">Проверить сейчас</button>
                 </div>
+                <progress id="catalogProgress" class="hidden" aria-label="Ход проверки"></progress>
                 <div id="catalogDetail" role="status" class="server-sub"></div>
                 <div class="public-tools public-filters">
                   <select class="field-select" aria-label="Страна выхода" id="countryFilter"><option value="">Все страны</option></select>
                   <select class="field-select" aria-label="Протокол" id="protocolFilter"><option value="">Все протоколы</option></select>
+                  <select class="field-select" aria-label="Транспорт" id="networkFilter"><option value="">TCP и UDP</option><option value="udp">UDP · Hysteria2, TUIC</option><option value="tcp">TCP</option></select>
                   <select class="field-select" aria-label="Минимальная скорость" id="speedFilter"><option value="0">Любая скорость</option><option value="1000">От 1 Мбит/с</option><option value="5000">От 5 Мбит/с</option><option value="10000">От 10 Мбит/с</option></select>
                   <select class="field-select" aria-label="Сервис" id="serviceFilter"><option value="">Все сервисы</option><option value="youtube">YouTube</option><option value="discord">Discord</option><option value="google">Google</option></select>
                   <select class="field-select" aria-label="Сортировка" id="sortPublic"><option value="rating">Стабильность</option><option value="ms">Задержка</option><option value="kbps">Скорость</option></select>
                 </div>
+                <div class="public-tools"><strong id="publicSummary"></strong><button id="clearPublic" class="ghost-btn small">Сбросить фильтры</button></div>
                 <div id="publicResults"></div>
                 <p class="server-sub">Страна выхода по Cloudflare. Скорость ориентировочная, по 128 КиБ. Рейтинг — доля успешных проверок из последних десяти. Зелёная метка означает ответ тестовой страницы, доступность видео и звонков может отличаться.</p>
               </div>
