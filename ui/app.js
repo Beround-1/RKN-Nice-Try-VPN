@@ -1146,7 +1146,8 @@
     $("catalogToggle").disabled=catalogBusy||!!active;
     display("catalogToggle",c.enabled?"Отключить каталог":"Включить каталог");
     $("catalogPanel").classList.toggle("hidden",!c.enabled);
-    $("catalogExpand").classList.toggle("hidden",!c.enabled||c.expanded);
+    $("catalogExpand").classList.toggle("hidden",!c.enabled||c.sources===c.available);
+    display("catalogExpand", "Включить "+c.available+" подписок и проверку каждые 15 минут");
     $("catalogExpand").disabled=catalogBusy||!!active;
     if(!c.enabled){$("publicResults").replaceChildren();lastCatalog="";return}
     const delay=Math.max(0,(c.started||0)+120-Math.floor(Date.now()/1000));
@@ -1157,10 +1158,22 @@
     if(c.total){$("catalogProgress").max=c.total;$("catalogProgress").value=c.done;}
     else $("catalogProgress").removeAttribute("value");
     display("catalogCount",c.busy?(c.total?"Проверено "+c.done+" из "+c.total:"Получаем списки…"):"Доступно "+c.rows.length+" · проверено "+c.done);
-    display("catalogDetail",[c.error,c.found?"Источников "+c.feeds+"/"+c.sources+" · записей "+c.found+" · подходят "+c.eligible:"",c.expanded?"Авто · 15 мин":"Авто · 3 ч",c.last?"Проверка "+fmt(c.last):"",c.next&&!c.busy?"Далее "+fmt(c.next):""].filter(Boolean).join("  ·  "));
-    const key=JSON.stringify([c.rows,c.busy,appState?.vpn_status,appState?.active_server?.id,publicFilters.map(id=>$(id).value)]);
+    display("catalogDetail",[c.error,c.reports.length?"Подходящих списков "+c.feeds+"/"+c.sources+" · записей "+c.found+" · подходят "+c.eligible:"",c.expanded?"Авто · 15 мин":"Авто · 3 ч",c.last?"Проверка "+fmt(c.last):"",c.next&&!c.busy?"Далее "+fmt(c.next):""].filter(Boolean).join("  ·  "));
+    $("feedDetails").classList.toggle("hidden",!c.reports.length);
+    const key=JSON.stringify([c.reports,c.rows,c.busy,appState?.vpn_status,appState?.active_server?.id,publicFilters.map(id=>$(id).value)]);
     if(lastCatalog===key)return;
     lastCatalog=key;
+    $("feedList").replaceChildren(...c.reports.map(feed=>{
+      const line=document.createElement("div");
+      const name=document.createElement("strong");
+      const info=document.createElement("span");
+      name.textContent=feed.name;
+      info.textContent=feed.eligible===null?"Список недоступен":
+        feed.eligible===0?"Нет совместимых профилей":"Подходят "+feed.eligible;
+      if(feed.ready)info.textContent+=" · доступны "+feed.ready;
+      line.append(name,info);
+      return line;
+    }));
     const country=code=>{try{return new Intl.DisplayNames(["ru"],{type:"region"}).of(code)||code}catch{return code}};
     for(const [id,field,label] of [["countryFilter","country","Все страны"],["protocolFilter","protocol","Все протоколы"]]){
       const el=$(id),old=el.value,values=[...new Set(c.rows.map(r=>r[field]))].sort();
@@ -1205,7 +1218,7 @@
   function bindFree(){
     $("openFreeReserve").onclick=()=>switchView("catalog");
     const enableExpanded=()=>{
-      if(window.confirm("Разрешить загрузку 8 публичных подписок и проверки до 24 адресов каждые 15 минут и при смене сети? Расходуется трафик. Они могут видеть ваш IP. Личные ключи не передаются. Для подключения будет отдельное подтверждение."))catalogAction("enable",{confirm:true});
+      if(window.confirm("Разрешить загрузку "+catalog.available+" публичных подписок и проверки до 24 адресов каждые 15 минут и при смене сети? Расходуется трафик. Они могут видеть ваш IP. Личные ключи не передаются. Для подключения будет отдельное подтверждение."))catalogAction("enable",{confirm:true});
     };
     $("catalogToggle").onclick=()=>catalog?.enabled?catalogAction("disable"):enableExpanded();
     $("catalogExpand").onclick=enableExpanded;

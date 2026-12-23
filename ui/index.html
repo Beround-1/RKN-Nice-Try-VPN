@@ -90,8 +90,8 @@
               </span>
               <span id="navServersCount" class="nav-count">0</span>
             </button>
-            <button class="nav-item" data-view="catalog" title="Бесплатные серверы">
-              <span class="nav-left"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="8" r="6.3"/><ellipse cx="8" cy="8" rx="2.8" ry="6.3"/><path d="M2 8h12"/></svg>Бесплатные</span>
+            <button class="nav-item" data-view="catalog" title="Халявные VPN">
+              <span class="nav-left"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="8" r="6.3"/><ellipse cx="8" cy="8" rx="2.8" ry="6.3"/><path d="M2 8h12"/></svg>Халявные VPN</span>
             </button>
             <button class="nav-item" data-view="subscriptions">
               <span class="nav-left">
@@ -172,14 +172,14 @@
           <div id="viewContainer" class="view-scroll">
             <div id="freeBanner" class="public-warning hidden"><strong>Сторонний сервер · публичная сеть</strong><button id="returnPersonal" class="ghost-btn small">Вернуться на личный VPN</button></div>
             <div id="viewCatalog" class="view-pane hidden">
-              <div class="panel-head"><h3>Бесплатные серверы</h3><button class="ghost-btn small" id="catalogToggle" disabled>Загрузка…</button></div>
+              <div class="panel-head"><h3>Халявные VPN</h3><button class="ghost-btn small" id="catalogToggle" disabled>Загрузка…</button></div>
               <div class="glass-panel public-intro">
                 <strong>Личный VPN остаётся основным</strong>
                 <p>Публичные узлы обслуживают посторонние люди. Они могут видеть адрес подключения, направления трафика и незашифрованные данные. Не используйте их для входа в важные аккаунты.</p>
                 <p>Тесты идут с этого компьютера. Для проверки из своей сети отключите другие VPN. Страна в списке показывает, где находится выход. Личные ключи хранятся отдельно.</p>
               </div>
               <button id="freeExit" class="ghost-btn small hidden">Отключить текущее соединение</button>
-              <button id="catalogExpand" class="ghost-btn small hidden">Включить 8 подписок и проверку каждые 15 минут</button>
+              <button id="catalogExpand" class="ghost-btn small hidden">Расширить каталог</button>
               <div id="catalogPanel" class="hidden">
                 <div class="public-tools">
                   <strong id="catalogCount"></strong>
@@ -187,6 +187,10 @@
                 </div>
                 <progress id="catalogProgress" class="hidden" aria-label="Ход проверки"></progress>
                 <div id="catalogDetail" role="status" class="server-sub"></div>
+                <details id="feedDetails" class="hidden">
+                  <summary>Источники подписок</summary>
+                  <div id="feedList"></div>
+                </details>
                 <div class="public-tools public-filters">
                   <select class="field-select" aria-label="Страна выхода" id="countryFilter"><option value="">Все страны</option></select>
                   <select class="field-select" aria-label="Протокол" id="protocolFilter"><option value="">Все протоколы</option></select>

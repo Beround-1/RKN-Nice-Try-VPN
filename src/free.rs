@@ -26,7 +26,10 @@ const SOURCES: &[(&str, &str)] = &[
         "Splate",
         "https://raw.githubusercontent.com/splatedk-web/vless-splate-configs-country/refs/heads/main/subscriptions/vless.txt",
     ),
-    ("NodesRadar", "https://radarhub.top/v2ray.txt"),
+    (
+        "Imnocrew SS",
+        "https://raw.githubusercontent.com/imnocrew/vpn-configs/master/top200-ss.txt",
+    ),
     (
         "3inker",
         "https://raw.githubusercontent.com/3inker/v2ray-subscription/main/subs/all_not_ru.txt",
@@ -51,6 +54,14 @@ const SOURCES: &[(&str, &str)] = &[
         "IgaReck SS",
         "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_SS+All_RUS.txt",
     ),
+    (
+        "IgaReck Mobile",
+        "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
+    ),
+    (
+        "Splate RU",
+        "https://raw.githubusercontent.com/splatedk-web/vless-splate-configs-country/refs/heads/main/subscriptions/ru.txt",
+    ),
 ];
 const PERIOD: u64 = 3 * 3600;
 const FAST: u64 = 15 * 60;
@@ -61,9 +72,23 @@ struct Stats {
     enabled: bool,
     #[serde(default)]
     expanded: bool,
+    #[serde(default)]
+    full: bool,
     scores: BTreeMap<String, Vec<bool>>,
     cursor: usize,
 }
+impl Stats {
+    fn source_count(&self) -> usize {
+        if !self.expanded {
+            2
+        } else if self.full {
+            SOURCES.len()
+        } else {
+            8
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     node: ServerProfile,
@@ -90,6 +115,7 @@ struct Catalog {
     done: usize,
     total: usize,
     feeds: usize,
+    reports: Vec<Option<usize>>,
     error: String,
 }
 fn lock() -> MutexGuard<'static, Catalog> {
@@ -267,10 +293,12 @@ async fn read(c: &reqwest::Client, url: &str, max: usize) -> Option<Vec<u8>> {
 }
 fn collect(body: &str) -> (usize, Vec<ServerProfile>) {
     let decoded;
+    let body = body.trim_start_matches('\u{feff}').trim();
     let text = if body.contains("://") {
         body
     } else {
-        decoded = decode_base64_utf8(body).unwrap_or_default();
+        let compact: String = body.split_ascii_whitespace().collect();
+        decoded = decode_base64_utf8(&compact).unwrap_or_default();
         &decoded
     };
     let mut count = 0;
@@ -278,8 +306,12 @@ fn collect(body: &str) -> (usize, Vec<ServerProfile>) {
         .lines()
         .take(1500)
         .filter_map(|l| {
+            let line = l.trim().trim_start_matches('\u{feff}');
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
             count += 1;
-            candidate(l)
+            candidate(line)
         })
         .collect();
     (count, nodes)
@@ -439,7 +471,17 @@ pub fn status() -> Value {
             rows.push(json!({"id":e.node.id,"country":e.country,"protocol":e.node.protocol.label(),"ms":e.ms,"kbps":e.speed,"youtube":e.youtube,"discord":e.discord,"google":e.google,"source":SOURCES[e.source].0,"checked":e.checked,"rating":score(history),"samples":history.len()}))
         }
     }
-    json!({"enabled":c.stats.enabled,"expanded":c.stats.expanded,"sources":if c.stats.expanded { SOURCES.len() } else { 2 },"started":c.started,"busy":c.busy,"last":c.at,"next":c.next,"error":c.error,"found":c.found,"eligible":c.eligible,"done":c.done,"total":c.total,"feeds":c.feeds,"rows":rows})
+    let reports: Vec<_> = c
+        .reports
+        .iter()
+        .enumerate()
+        .map(|(i, count)| {
+            let name = SOURCES[i].0;
+            let ready = rows.iter().filter(|row| row["source"] == name).count();
+            json!({"name":name,"eligible":count,"ready":ready})
+        })
+        .collect();
+    json!({"enabled":c.stats.enabled,"expanded":c.stats.expanded,"sources":c.stats.source_count(),"available":SOURCES.len(),"reports":reports,"started":c.started,"busy":c.busy,"last":c.at,"next":c.next,"error":c.error,"found":c.found,"eligible":c.eligible,"done":c.done,"total":c.total,"feeds":c.feeds,"rows":rows})
 }
 fn invalidate(c: &mut Catalog) {
     c.generation = c.generation.wrapping_add(1);
@@ -453,6 +495,7 @@ fn invalidate(c: &mut Catalog) {
     c.found = 0;
     c.eligible = 0;
     c.feeds = 0;
+    c.reports.clear();
     c.error.clear();
 }
 pub fn network_changed() {
@@ -467,14 +510,15 @@ pub fn network_changed() {
 }
 pub fn toggle(enable: bool) -> bool {
     let mut c = lock();
-    let previous = (c.stats.enabled, c.stats.expanded);
-    if previous == (enable, enable) {
+    let previous = (c.stats.enabled, c.stats.expanded, c.stats.full);
+    if previous == (enable, enable, enable) {
         return true;
     }
     c.stats.enabled = enable;
     c.stats.expanded = enable;
+    c.stats.full = enable;
     if !persist(&c.stats) {
-        (c.stats.enabled, c.stats.expanded) = previous;
+        (c.stats.enabled, c.stats.expanded, c.stats.full) = previous;
         return false;
     }
     invalidate(&mut c);
@@ -498,6 +542,7 @@ pub fn schedule(manual: bool) {
         c.found = 0;
         c.eligible = 0;
         c.feeds = 0;
+        c.reports.clear();
         c.error.clear();
         c.generation
     };
@@ -518,14 +563,15 @@ pub fn schedule(manual: bool) {
 async fn refresh(generation: u64) -> Option<()> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("RKN-Nice-Try-VPN/1.7")
+        .user_agent(concat!("RKN-Nice-Try-VPN/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(12))
         .build()
         .ok()?;
     let mut feeds = vec![];
     let mut found = 0;
     let expanded = lock().stats.expanded;
-    let sources = if expanded { SOURCES } else { &SOURCES[..2] };
+    let sources = &SOURCES[..lock().stats.source_count()];
+    let mut reports = vec![None; sources.len()];
     let mut tasks = tokio::task::JoinSet::new();
     for (i, &(_, url)) in sources.iter().enumerate() {
         let client = client.clone();
@@ -540,6 +586,7 @@ async fn refresh(generation: u64) -> Option<()> {
             return None;
         }
         if let Ok(Some((i, (n, mut list)))) = result {
+            reports[i] = Some(list.len());
             found += n;
             if !list.is_empty() {
                 list.reverse();
@@ -564,18 +611,20 @@ async fn refresh(generation: u64) -> Option<()> {
             break;
         }
     }
-    if all.is_empty() {
-        return None;
-    }
+
     let mut batch = vec![];
     {
         let mut c = lock();
         if c.generation != generation {
             return None;
         }
+        c.reports = reports;
         c.found = found;
         c.feeds = feeds.len();
         c.eligible = all.len();
+        if all.is_empty() {
+            return None;
+        }
         let limit = if expanded { LIMIT } else { 12 };
         let offset = c.stats.cursor % all.len();
         all.rotate_left(offset);
@@ -705,6 +754,27 @@ mod tests {
         assert!(!legacy.expanded);
     }
     #[test]
+    fn feed_formats_and_migration() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let raw = "# public\n\ntrojan://test@1.1.1.1:443\n";
+        let encoded = STANDARD.encode(raw);
+        let wrapped = format!("\u{feff}{}\r\n{}", &encoded[..8], &encoded[8..]);
+        for text in [raw, &wrapped] {
+            let (count, rows) = collect(text);
+            assert_eq!((count, rows.len()), (1, 1));
+        }
+        let mut old: Stats =
+            serde_json::from_str(r#"{"enabled":true,"expanded":true,"scores":{},"cursor":0}"#)
+                .unwrap();
+        assert_eq!(old.source_count(), 8);
+        old.full = true;
+        assert_eq!(old.source_count(), SOURCES.len());
+        assert_eq!(
+            SOURCES.iter().map(|s| s.1).collect::<HashSet<_>>().len(),
+            SOURCES.len()
+        );
+    }
+    #[test]
     fn extra_public_protocols() {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let msg = r#"{"add":"1.1.1.1","port":"443","id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","aid":"0","net":"ws","tls":"tls","sni":"example.com"}"#;
@@ -754,7 +824,7 @@ mod tests {
         assert!(std::env::var_os("VPN_TEST_DATA").is_some());
         assert!(toggle(true));
         schedule(false);
-        for _ in 0..1800 {
+        for _ in 0..3100 {
             if !lock().busy {
                 break;
             }
