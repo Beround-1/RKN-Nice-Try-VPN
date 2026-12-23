@@ -257,7 +257,7 @@ impl VpnEngine {
                 xray: None,
                 proxy_applied: false,
                 kill_switch_blocked: false,
-                sub_tick_counter: 0,
+                sub_tick_counter: 59,
             })),
             toast_seq: Arc::new(AtomicU64::new(1)),
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -393,6 +393,20 @@ impl VpnEngine {
         guard.logs.clear();
     }
 
+    fn same_profile(a: &ServerProfile, b: &ServerProfile) -> bool {
+        a.protocol == b.protocol
+            && a.host == b.host
+            && a.port == b.port
+            && !a.credential.is_empty()
+            && a.credential == b.credential
+            && a.tls == b.tls
+            && a.transport == b.transport
+            && a.flow == b.flow
+            && a.pair_id == b.pair_id
+            && a.obfs == b.obfs
+            && a.obfs_password == b.obfs_password
+    }
+
     pub fn import_text(&self, text: &str, group_hint: Option<&str>) -> usize {
         let imported = parse_import_text(text, group_hint, None);
         if imported.is_empty() {
@@ -401,6 +415,14 @@ impl VpnEngine {
         let count = imported.len();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for mut srv in imported {
+            if route_family(srv.protocol)
+                && guard
+                    .servers
+                    .iter()
+                    .any(|s| s.subscription_id.is_some() && Self::same_profile(s, &srv))
+            {
+                continue;
+            }
             if let Some(existing) = guard.servers.iter_mut().find(|s| {
                 s.id == srv.id
                     || (is_paired_protocol(srv.protocol)
@@ -665,17 +687,32 @@ impl VpnEngine {
             return Err("Subscription URL must start with http:// or https://".to_string());
         }
 
-        let resp = self
-            .http_client
+        let managed = url::Url::parse(&trimmed).is_ok_and(|u| u.path().starts_with("/rkn-sub/"));
+        let client = if managed {
+            if !trimmed.starts_with("https://") {
+                return Err("Для личной подписки нужен HTTPS".into());
+            }
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(concat!("RKN-Nice-Try-VPN/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|_| "Ошибка HTTPS")?
+        } else {
+            self.http_client.clone()
+        };
+        let resp = client
             .get(&trimmed)
             .send()
             .await
-            .map_err(|e| format!("Network error: {e}"))?;
-
+            .map_err(|_| "Не удалось загрузить подписку. Проверьте подключение.")?;
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status().as_u16()));
         }
-
+        let expected = resp
+            .headers()
+            .get("x-rkn-profiles")
+            .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
         let header_info = resp
             .headers()
             .get("subscription-userinfo")
@@ -690,8 +727,9 @@ impl VpnEngine {
         let body = resp
             .text()
             .await
-            .map_err(|e| format!("Failed reading subscription body: {e}"))?;
+            .map_err(|e| format!("Failed reading subscription body: {}", e.without_url()))?;
 
+        let refreshing = existing_id.is_some();
         let sub_id = existing_id.unwrap_or_else(|| {
             let mut h = Sha256::new();
             h.update(trimmed.as_bytes());
@@ -703,6 +741,16 @@ impl VpnEngine {
             .unwrap_or_else(|| host_label_from_url(&trimmed));
 
         let mut parsed = parse_import_text(&body, Some(&sub_name), Some(&sub_id));
+        if managed
+            && (expected != Some(parsed.len())
+                || parsed.len() != body.lines().filter(|s| !s.trim().is_empty()).count()
+                || parsed
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| parsed[..i].iter().any(|other| Self::same_profile(s, other))))
+        {
+            return Err("Подписка неполная. Прежние профили сохранены.".into());
+        }
         if parsed.is_empty() {
             return Err("No compatible VPN servers found in subscription".to_string());
         }
@@ -730,6 +778,34 @@ impl VpnEngine {
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if refreshing
+                && !guard
+                    .subscriptions
+                    .iter()
+                    .any(|s| s.id == sub_id && s.url == sub.url)
+            {
+                return Err("Подписка удалена".into());
+            }
+            if managed {
+                for new in &mut parsed {
+                    let mut matches = guard.servers.iter().filter(|s| {
+                        (s.subscription_id.is_none() || s.subscription_id.as_ref() == Some(&sub_id))
+                            && Self::same_profile(s, new)
+                    });
+                    if let Some(old) = matches.next() {
+                        let favorite = old.favorite || matches.any(|s| s.favorite);
+                        new.id = old.id.clone();
+                        new.favorite = favorite;
+                        new.latency_ms = old.latency_ms;
+                        new.last_ping_at = old.last_ping_at;
+                    } else {
+                        new.id = format!("{}_{}", sub_id, new.id);
+                    }
+                }
+                guard.servers.retain(|s| {
+                    s.subscription_id.is_some() || !parsed.iter().any(|p| Self::same_profile(p, s))
+                });
+            }
             let prev_favs: HashMap<String, bool> = guard
                 .servers
                 .iter()
@@ -738,7 +814,7 @@ impl VpnEngine {
                 .collect();
             for s in &mut parsed {
                 if let Some(&fav) = prev_favs.get(&s.id) {
-                    s.favorite = fav;
+                    s.favorite |= fav;
                 }
             }
             guard
@@ -2134,9 +2210,20 @@ impl VpnEngine {
         for sub in due {
             let eng = self.clone();
             tokio::spawn(async move {
-                let _ = eng
-                    .add_or_refresh_subscription(sub.url, Some(sub.name), Some(sub.id))
-                    .await;
+                if eng
+                    .add_or_refresh_subscription(sub.url, Some(sub.name), Some(sub.id.clone()))
+                    .await
+                    .is_err()
+                {
+                    let mut g = eng.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(s) = g
+                        .subscriptions
+                        .iter_mut()
+                        .find(|s| s.id == sub.id && s.updated_at == sub.updated_at)
+                    {
+                        s.last_error = Some("Нет обновления. Сохранены прежние профили.".into());
+                    }
+                }
             });
         }
     }
@@ -2882,4 +2969,55 @@ async fn live_triple() {
     .await;
     engine.shutdown();
     assert_eq!(test, Ok(()));
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Reads private subscription and manual profiles from stdin in a temporary test directory"]
+async fn live_subscription() {
+    assert!(std::env::var_os("VPN_TEST_DATA").is_some());
+    let input = std::io::read_to_string(std::io::stdin()).unwrap();
+    let (url, lines) = input.split_once('\n').unwrap();
+    let engine = VpnEngine::new(
+        Arc::new(RwLock::new(AppConfig {
+            vpn_mode: "manual".into(),
+            ..Default::default()
+        })),
+        Arc::new(BandwidthTracker::load()),
+    );
+    for line in lines.lines() {
+        engine.import_text(line, None);
+    }
+    assert_eq!(engine.snapshot(None).servers.len(), 5);
+    engine.inner.lock().unwrap().servers[0].favorite = true;
+    for _ in 0..2 {
+        let sub = engine
+            .add_or_refresh_subscription(url.into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(sub.server_count, 5);
+        let snap = engine.snapshot(None);
+        assert_eq!(snap.servers.len(), 5);
+        assert_eq!(snap.subscriptions.len(), 1);
+        assert!(snap.servers.iter().any(|s| s.favorite));
+        assert!(
+            snap.servers
+                .iter()
+                .all(|s| s.subscription_id.as_ref() == Some(&sub.id)
+                    && same_account(s, &snap.servers[0]))
+        );
+    }
+    engine.inner.lock().unwrap().subscriptions[0].updated_at = 0;
+    engine.check_due_subscriptions();
+    for _ in 0..100 {
+        if engine.snapshot(None).subscriptions[0].updated_at > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let snap = engine.snapshot(None);
+    assert!(snap.subscriptions[0].updated_at > 0);
+    assert_eq!(snap.servers.len(), 5);
+    assert_eq!(snap.subscriptions[0].auto_update_hours, 12);
+    engine.shutdown();
 }

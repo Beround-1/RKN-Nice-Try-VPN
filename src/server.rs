@@ -339,10 +339,29 @@ struct ImportUriReq {
     group: Option<String>,
 }
 
+#[cfg(test)]
+#[test]
+fn recognize_subscription(){
+    let link=format!("https://example.org/rkn-sub/{}", "a".repeat(43));
+    assert!(personal_subscription(&link));
+    assert!(!personal_subscription(&link.replace("https:","http:")));
+    assert!(!personal_subscription("https://example.org/"));
+}
+
+fn personal_subscription(text:&str)->bool {
+    let Ok(link)=url::Url::parse(text.trim()) else{return false};
+    link.scheme()=="https" && link.host_str().is_some() && link.username().is_empty()
+        && link.password().is_none() && link.query().is_none() && link.fragment().is_none()
+        && link.path().strip_prefix("/rkn-sub/").is_some_and(|key|key.len()==43 && key.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-' || b==b'_'))
+}
+
 async fn vpn_import_uri(
     State(state): State<ServerState>,
     Json(req): Json<ImportUriReq>,
 ) -> (StatusCode, Json<ActionResp>) {
+    if personal_subscription(&req.text){
+        return add_subscription(State(state),Json(AddSubReq{url:req.text,name:req.group})).await;
+    }
     let n = state.engine.import_text(&req.text, req.group.as_deref());
     if n == 0 {
         return ActionResp::err(
@@ -377,6 +396,9 @@ async fn vpn_import_clipboard(State(state): State<ServerState>) -> (StatusCode, 
         Err(e) => return ActionResp::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
+    if personal_subscription(&text){
+        return add_subscription(State(state),Json(AddSubReq{url:text,name:None})).await;
+    }
     let n = state.engine.import_text(&text, None);
     if n == 0 {
         state

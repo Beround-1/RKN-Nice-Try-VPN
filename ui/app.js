@@ -831,7 +831,9 @@
           <div class="sub-top">
             <div>
               <strong>${escHtml(sub.name)}</strong>
-              <div class="server-sub">${sub.server_count} серверов · Истекает: ${escHtml(exp)}</div>
+              <div class="server-sub">${sub.server_count} профилей · ${escHtml(exp)}</div>
+              <div class="server-sub">Обновлено ${escHtml(new Date(sub.updated_at * 1000).toLocaleString())} · каждые ${Number(sub.auto_update_hours)} ч</div>
+              ${sub.last_error ? '<div class="server-sub">' + escHtml(sub.last_error) + '</div>' : ''}
             </div>
             <div class="pane-actions">
               <button class="ghost-btn small" data-refresh-sub="${escHtml(sub.id)}">Обновить</button>
