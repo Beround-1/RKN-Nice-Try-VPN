@@ -96,6 +96,18 @@ pub struct ServerProfile {
     pub country_code: Option<String>,
 }
 
+impl ServerProfile {
+    /// Applies only to our TLS endpoint, including manually imported profiles.
+    pub fn personal_warp(&self) -> bool {
+        !crate::free::public(self)
+            && self.host.eq_ignore_ascii_case("anisolo.online")
+            && self.port == 443
+            && self.tls.enabled
+            && !self.tls.insecure
+            && matches!(self.protocol, Protocol::Vless | Protocol::Hysteria2 | Protocol::AnyTls | Protocol::Trojan)
+    }
+}
+
 impl Default for ServerProfile {
     fn default() -> Self {
         Self {

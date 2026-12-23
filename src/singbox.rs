@@ -98,9 +98,20 @@ pub fn build_singbox_config(
     let has_geoip_ru = srs_geoip_ru_path().exists();
     let has_geosite_ads = srs_geosite_ads_path().exists();
 
-    let dns = build_dns(cfg, has_geosite_ru);
+    let mut dns = build_dns(cfg, has_geosite_ru);
     let inbounds = build_inbounds(cfg);
-    let route = build_route(cfg, has_geosite_ru, has_geoip_ru, has_geosite_ads);
+    let mut route = build_route(cfg, has_geosite_ru, has_geoip_ru, has_geosite_ads);
+    if active_server.personal_warp() {
+        dns["strategy"] = json!("ipv4_only");
+        // Keep the IPv6 TUN route so literal IPv6 cannot fall through to Windows.
+        dns["rules"].as_array_mut().unwrap().insert(0, json!({
+            "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"
+        }));
+        route["default_domain_resolver"] = json!({"server":"dns_local","strategy":"ipv4_only"});
+        route["rules"].as_array_mut().unwrap().insert(0, json!({
+            "ip_version": 6, "action": "reject"
+        }));
+    }
 
     let mut root = json!({
         "log": {
@@ -683,6 +694,26 @@ mod tests {
     use crate::config::singbox_exe_path;
     use crate::parser::{parse_single_uri, parse_wireguard_conf};
     use std::process::Command;
+
+    #[test]
+    fn personal_ipv4_policy() {
+        let personal = parse_single_uri("anytls://test@anisolo.online:443?sni=anisolo.online&alpn=anytls").unwrap();
+        let other = parse_single_uri("anytls://test@example.org:443?sni=example.org&alpn=anytls").unwrap();
+        for mode in ["tun", "system_proxy"] {
+            let cfg = AppConfig { vpn_mode: mode.into(), ..Default::default() };
+            let make = |s: &ServerProfile| build_singbox_config(std::slice::from_ref(s), s, &cfg).0;
+            let config = make(&personal);
+            assert_eq!(config["dns"]["strategy"], "ipv4_only");
+            assert_eq!(config["dns"]["rules"][0]["query_type"][0], "AAAA");
+            assert_eq!(config["route"]["rules"][0]["ip_version"], 6);
+            assert_eq!(config["route"]["rules"][0]["action"], "reject");
+            assert_eq!(make(&other)["dns"]["strategy"], "prefer_ipv4");
+            let mut proc = Command::new(singbox_exe_path()).args(["check","-c","stdin"])
+                .stdin(std::process::Stdio::piped()).spawn().unwrap();
+            serde_json::to_writer(proc.stdin.take().unwrap(), &config).unwrap();
+            assert!(proc.wait().unwrap().success());
+        }
+    }
 
     #[test]
     fn generated_configs_pass_singbox_check() {

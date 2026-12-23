@@ -169,7 +169,11 @@ pub fn prepare(cfg: &mut Value, servers: &[ServerProfile]) -> Result<Option<Brid
         let input = format!("in_{port}");
         ins.push(json!({"listen":"127.0.0.1","port":port,"protocol":"socks","tag":input,
             "settings":{"auth":"password","accounts":[{"user":"local","pass":pass}],"udp":true,"ip":"127.0.0.1"}}));
-        outs.push(outbound(s)?);
+        let mut outbound = outbound(s)?;
+        if s.personal_warp() {
+            outbound["streamSettings"]["sockopt"] = json!({"domainStrategy":"ForceIPv4"});
+        }
+        outs.push(outbound);
         rules.push(json!({"type":"field","inboundTag":[input],"outboundTag":tag}));
         *ob = json!({"type":"socks","tag":tag,"server":"127.0.0.1","server_port":port,"version":"5","username":"local","password":pass});
     }

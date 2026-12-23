@@ -102,7 +102,7 @@ fn same_account(a: &ServerProfile, b: &ServerProfile) -> bool {
     if !route_family(a.protocol) && !route_family(b.protocol) {
         return true;
     }
-    if a.subscription_id != b.subscription_id {
+    if a.subscription_id != b.subscription_id || a.personal_warp() != b.personal_warp() {
         return false;
     }
     if a.protocol == Protocol::Vless && b.protocol == Protocol::Vless {
@@ -130,15 +130,29 @@ fn auto_start<'a>(
     saved: Option<&str>,
 ) -> Option<&'a ServerProfile> {
     servers.iter().filter(|s| same_account(selected, s)).filter_map(|s| {
-        let hy2 = !crate::free::public(s) && s.protocol == Protocol::Hysteria2;
+        let primary = if selected.personal_warp() {
+            s.protocol == Protocol::Vless && s.transport.network == "xhttp"
+        } else {
+            !crate::free::public(s) && s.protocol == Protocol::Hysteria2
+        };
         let remembered = saved.map(crate::xray::base_id) == Some(s.id.as_str());
-        (hy2 || remembered).then_some(((!hy2, !remembered, s.id != selected.id), s))
+        (primary || remembered).then_some(((!primary, !remembered, s.id != selected.id), s))
     }).min_by_key(|(rank, _)| *rank).map(|(_, s)| s)
 }
 
-fn reserve_rank(s: &ServerProfile, score: u32, optimize: bool) -> (bool, u32) {
-    let priority = !optimize && !crate::free::public(s) && s.protocol == Protocol::Hysteria2;
-    (!priority, score)
+fn reserve_rank(s: &ServerProfile, score: u32, optimize: bool) -> (u8, u32) {
+    let rank = if optimize || crate::free::public(s) {
+        0
+    } else if s.personal_warp() {
+        match s.protocol {
+            Protocol::Vless if s.transport.network == "xhttp" => 0,
+            Protocol::AnyTls => 1,
+            _ => 2,
+        }
+    } else {
+        u8::from(s.protocol != Protocol::Hysteria2)
+    };
+    (rank, score)
 }
 
 // A high second sample matters more than a lucky low first sample.
@@ -969,6 +983,90 @@ impl VpnEngine {
         self.evaluate_routes(initial, false).await;
     }
 
+    // The selector can answer /delay while the application's mixed proxy is still broken.
+    // Reuse the running core and only commit a switch after seeing the expected exit.
+    async fn check_personal_route(
+        &self,
+        cfg: &AppConfig,
+        nodes: &[ServerProfile],
+        pid: Option<u32>,
+    ) -> bool {
+        let active = &nodes[0];
+        let current = |g: &MutableEngine| {
+            g.vpn_status == VpnStatus::Connected
+                && g.child.as_ref().map(Child::id) == pid
+                && g.active_server_id.as_ref() == Some(&active.id)
+        };
+        let mut selected = active;
+        let mut exit = personal_exit(cfg.mixed_port).await;
+        let mut ready = Vec::new();
+        if exit.is_none() {
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !current(&g) { return false; }
+                g.exit_ip = None;
+                g.diagnostics = None;
+                g.route_status = vec![if nodes.len() > 1 {
+                    "Нет ответа WARP. Проверяю резервные профили…"
+                } else {
+                    "Нет ответа WARP. Повторю проверку автоматически."
+                }.into()];
+            }
+            let candidates = &nodes[1..];
+            let first = self.clash_urltest_batch(cfg.clash_api_port, candidates).await;
+            ready.extend(candidates.iter()
+                .filter(|s| first.get(&s.id).is_some_and(Option::is_some))
+                .cloned());
+            let second = self.clash_urltest_batch(cfg.clash_api_port, &ready).await;
+            ready.retain(|s| second.get(&s.id).is_some_and(Option::is_some));
+            ready.sort_by_key(|s| {
+                let worst = route_score(first[&s.id], second[&s.id], false);
+                reserve_rank(s, worst.unwrap_or(u32::MAX), false)
+            });
+
+            for candidate in &ready {
+                if !current(&self.inner.lock().unwrap_or_else(|e| e.into_inner()))
+                    || !self.config.read().unwrap_or_else(|e| e.into_inner()).auto_failover
+                {
+                    break;
+                }
+                if !self.select_route(cfg.clash_api_port, &candidate.id).await { continue; }
+                selected = candidate;
+                exit = personal_exit(cfg.mixed_port).await;
+                if exit.is_some() { break; }
+            }
+        }
+        let switched = selected.id != active.id;
+        let ok = exit.is_some();
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !current(&g) { return false; }
+            g.active_server_id = Some(selected.id.clone());
+            let restored = g.exit_ip.is_none();
+            g.exit_ip = exit;
+            if !ok {
+                g.route_status = vec!["Выход WARP недоступен. Повторю проверку автоматически.".into()];
+                return false;
+            }
+            if switched || restored {
+                let label = crate::xray::label(selected);
+                g.route_status = vec![format!("{label} · IPv4 · WARP подтверждён")];
+                crate::care::remember(&selected.id);
+                crate::care::event(&format!("{} · {label}", if switched { "Резерв" } else { "WARP доступен" }));
+            }
+        }
+        if switched {
+            self.push_toast(format!("Включён резерв · {}", crate::xray::label(selected)), false);
+        }
+        true
+    }
+
+    async fn select_route(&self, port: u16, id: &str) -> bool {
+        self.local_client.put(format!("http://127.0.0.1:{port}/proxies/proxy"))
+            .json(&serde_json::json!({"name":node_tag(id)}))
+            .send().await.is_ok_and(|r| r.status().is_success())
+    }
+
     async fn evaluate_routes(&self, initial: bool, optimize: bool) -> bool {
         let _serial = self.route_lock.lock().await;
         let cfg = self
@@ -1004,6 +1102,9 @@ impl VpnEngine {
                 g.exit_ip.is_none(),
             )
         };
+        if a.personal_warp() && !optimize {
+            return self.check_personal_route(&cfg, &nodes, pid).await;
+        }
         let port = cfg.clash_api_port;
         let current = |g: &MutableEngine| {
             g.vpn_status == VpnStatus::Connected
@@ -1146,14 +1247,7 @@ impl VpnEngine {
             {
                 return false;
             }
-            if !self
-                .local_client
-                .put(format!("http://127.0.0.1:{port}/proxies/proxy"))
-                .json(&serde_json::json!({"name":node_tag(&next.id)}))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
+            if !self.select_route(port, &next.id).await {
                 self.push_toast("Не удалось переключить локальный прокси", true);
                 return false;
             }
@@ -1544,6 +1638,9 @@ impl VpnEngine {
         // Stop existing session if running
         self.stop_child_only();
 
+        // IPv4 policy is session-wide. Switching to another policy must rebuild the core.
+        let mut all_servers = all_servers;
+        all_servers.retain(|s| s.personal_warp() == server.personal_warp());
         let mut routes = all_servers.clone();
         routes.sort_by_key(|s| (
             !same_account(&server, s),
@@ -1561,7 +1658,8 @@ impl VpnEngine {
         if !crate::free::public(&server) {
             routes.extend(crate::xray::variants(&all_servers, seed));
         }
-        if let Some(saved) = auto_route
+        if !server.personal_warp()
+            && let Some(saved) = auto_route
             && crate::xray::base_id(&saved) == server.id
             && let Some(variant) = routes.iter().find(|s| s.id == saved)
         {
@@ -1593,7 +1691,8 @@ impl VpnEngine {
                 if server.transport.network == "xhttp" {
                     let Some(backup) = native
                         .iter()
-                        .find(|s| cfg.auto_failover && same_account(&server, s))
+                        .filter(|s| cfg.auto_failover && same_account(&server, s))
+                        .min_by_key(|s| reserve_rank(s, 0, false))
                     else {
                         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         g.vpn_status = VpnStatus::Error;
@@ -2420,9 +2519,30 @@ async fn fetch_exit_ip_with_client(client: &reqwest::Client) -> Option<ExitIpInf
     trace(client).await.map(|t| t.0)
 }
 
+async fn personal_exit(port: u16) -> Option<ExitIpInfo> {
+    let client = reqwest::Client::builder()
+        .proxy(Proxy::all(format!("http://127.0.0.1:{port}")).ok()?)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4))
+        .build().ok()?;
+    for url in ["https://www.cloudflare.com/cdn-cgi/trace", "https://one.one.one.one/cdn-cgi/trace"] {
+        if let Some((ip, Some(warp), _)) = trace_url(&client, url).await
+            && matches!(warp.as_str(), "on" | "plus")
+            && ip.ip.parse::<std::net::Ipv4Addr>().is_ok()
+        {
+            return Some(ip);
+        }
+    }
+    None
+}
+
 async fn trace(client: &reqwest::Client) -> Option<(ExitIpInfo, Option<String>, Option<String>)> {
+    trace_url(client, "https://www.cloudflare.com/cdn-cgi/trace").await
+}
+
+async fn trace_url(client: &reqwest::Client, url: &str) -> Option<(ExitIpInfo, Option<String>, Option<String>)> {
     let body = client
-        .get("https://www.cloudflare.com/cdn-cgi/trace")
+        .get(url)
         .send()
         .await
         .ok()?
@@ -2991,6 +3111,73 @@ fn score_requires_consistent_https() {
 
 #[cfg(test)]
 #[test]
+fn personal_priority_is_scoped() {
+    let x = crate::parser::parse_single_uri("vless://11111111-2222-3333-4444-555555555555@anisolo.online:443?type=xhttp&security=tls&sni=anisolo.online").unwrap();
+    let mut h = crate::parser::parse_single_uri("hy2://test@anisolo.online:443?sni=anisolo.online").unwrap();
+    h.pair_id = Some(hex::encode(&Sha256::digest(format!("pair-v1:{}", x.credential))[..16]));
+    let mut other = x.clone();
+    other.subscription_id = Some("another".into());
+    other.id = "other".into();
+    let profiles = [h.clone(), other, x.clone()];
+    assert!(auto_start(&h, &profiles, Some(&h.id)).is_some_and(|s| s.id == x.id));
+    assert!(reserve_rank(&x, 400, false) < reserve_rank(&h, 20, false));
+    assert!(reserve_rank(&x, 400, true) > reserve_rank(&h, 20, true));
+    let mut public = x.clone();
+    public.id = "free-example".to_string();
+    assert!(!public.personal_warp());
+    assert!(!same_account(&public, &x));
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Uses personal profiles on stdin and isolated local ports"]
+async fn live_personal_recovery() {
+    assert!(std::env::var_os("VPN_TEST_DATA").is_some());
+    let profiles = parse_import_text(&std::io::read_to_string(std::io::stdin()).unwrap(), None, Some("isolated"));
+    assert!(profiles.len() == 3 && profiles.iter().all(ServerProfile::personal_warp));
+    let udp = profiles.iter().find(|s| s.protocol == Protocol::Hysteria2).unwrap();
+    let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let cfg = AppConfig {
+        vpn_mode: "manual".into(), mixed_port: free(), clash_api_port: free(),
+        selected_server_id: Some(udp.id.clone()), auto_failover: true, ..Default::default()
+    };
+    let engine = VpnEngine::new(Arc::new(RwLock::new(cfg)), Arc::new(BandwidthTracker::load()));
+    engine.inner.lock().unwrap().servers = profiles;
+    let test = async {
+        engine.connect(None).await.map_err(|_| "startup")?;
+        for _ in 0..100 {
+            if engine.inner.lock().unwrap().exit_ip.is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let verified = |protocol| {
+            let snap = engine.snapshot(None);
+            snap.active_server.is_some_and(|s| s.protocol == protocol)
+                && snap.exit_ip.is_some_and(|ip| ip.isp.as_deref() == Some("Cloudflare WARP")
+                    && ip.ip.parse::<std::net::Ipv4Addr>().is_ok())
+        };
+        if !verified(Protocol::Vless) { return Err("XHTTP IPv4 WARP"); }
+        println!("XHTTP IPv4 WARP confirmed");
+        let pid = {
+            let mut g = engine.inner.lock().unwrap();
+            g.xray.take();
+            g.child.as_ref().map(Child::id)
+        };
+        for _ in 0..200 {
+            if verified(Protocol::AnyTls) { break; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if !verified(Protocol::AnyTls) || engine.inner.lock().unwrap().child.as_ref().map(Child::id) != pid {
+            return Err("automatic AnyTLS recovery");
+        }
+        println!("AnyTLS IPv4 WARP confirmed after terminating the Xray bridge");
+        Ok(())
+    }.await;
+    engine.shutdown();
+    assert_eq!(test, Ok(()));
+}
+
+#[cfg(test)]
+#[test]
 fn extra_protocol_pairing() {
     let parse = crate::parser::parse_single_uri;
     let mut h = parse(
@@ -3091,7 +3278,7 @@ async fn live_triple() {
         }
         println!("route stale ping rejected, cold start WARP OK");
         engine.disconnect();
-        if profiles.len() == 5 {
+        if profiles.len() == 5 && !t.personal_warp() {
             engine.connect(None).await.map_err(|_| "auto start")?;
             for _ in 0..100 {
                 if engine.snapshot(None).exit_ip.is_some() { break; }
@@ -3111,6 +3298,12 @@ async fn live_triple() {
             (Some(Protocol::AnyTls), Protocol::Vless),
             (Some(Protocol::Vless), Protocol::AnyTls),
         ];
+        if t.personal_warp() && profiles.iter().any(|s| s.protocol == Protocol::Hysteria2) {
+            cases.extend([
+                (Some(Protocol::Vless), Protocol::Hysteria2),
+                (Some(Protocol::Hysteria2), Protocol::Vless),
+            ]);
+        }
         if profiles.len() == 5 {
             cases.extend([
                 (Some(Protocol::AnyTls), Protocol::Hysteria2),
@@ -3123,8 +3316,12 @@ async fn live_triple() {
             let mut id = t.id.clone();
             for n in &mut nodes {
                 if failed.is_some() && n.protocol != expected {
-                    n.host = "127.0.0.1".into();
-                    n.port = free();
+                    if n.personal_warp() {
+                        n.tls.server_name = Some("invalid.example".into());
+                    } else {
+                        n.host = "127.0.0.1".into();
+                        n.port = free();
+                    }
                     if Some(n.protocol) == failed {
                         id = n.id.clone();
                     }
@@ -3174,7 +3371,9 @@ async fn live_triple() {
                     d.paths.len(),
                     d.paths.iter().filter(|p| p.contains(" мс")).count()
                 );
-                if d.paths.len() != profiles.len() + 2 || !d.paths.iter().all(|p| p.contains(" мс"))
+                let seed = profiles.iter().find(|s| s.protocol == Protocol::Vless).unwrap();
+                let expected_paths = profiles.len() + crate::xray::variants(&profiles, seed).len();
+                if d.paths.len() != expected_paths || !d.paths.iter().all(|p| p.contains(" мс"))
                 {
                     return Err("probes");
                 }
