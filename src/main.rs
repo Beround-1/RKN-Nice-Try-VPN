@@ -4,6 +4,7 @@
 mod bandwidth;
 mod config;
 mod care;
+mod free;
 mod icon;
 mod models;
 mod mode;

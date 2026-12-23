@@ -57,6 +57,7 @@ pub async fn start_server(
         .route("/theme-art/{name}", get(serve_theme_art))
         .route("/api/state", get(get_state))
         .route("/api/care",post(care_action))
+        .route("/api/catalog",post(catalog_action))
         .route("/api/settings", post(update_settings))
         .route("/api/vpn/connect", post(vpn_connect))
         .route("/api/vpn/disconnect", post(vpn_disconnect))
@@ -797,4 +798,37 @@ async fn care_action(State(state):State<ServerState>,headers:axum::http::HeaderM
     let after=state.engine.snapshot(None);
     if after.connected_since!=snap.connected_since || after.active_route!=snap.active_route{return fail()}
     Json(result.unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct CatalogRequest {
+    action:String,
+    id:Option<String>,
+    confirm:Option<bool>,
+}
+
+async fn catalog_action(State(state):State<ServerState>,headers:axum::http::HeaderMap,Json(req):Json<CatalogRequest>)->Json<serde_json::Value>{
+    use crate::free;
+    use serde_json::json;
+    let error=|msg:&str|Json(json!({"failed":msg}));
+    if headers.get("origin").and_then(|h|h.to_str().ok())!=Some(format!("http://127.0.0.1:{}",state.port).as_str()){
+        return error("Запрос отклонён")
+    }
+    match req.action.as_str(){
+        "status"=>{},
+        "enable" if req.confirm==Some(true)=>{
+            if !free::toggle(true){return error("Не удалось сохранить настройку")}
+            free::schedule(true);
+        }
+        "disable"=>{
+            if state.engine.is_public(){return error("Сначала отключите публичный сервер")}
+            if !free::toggle(false){return error("Не удалось сохранить настройку")}
+        }
+        "refresh"=>free::schedule(true),
+        "connect" if req.confirm==Some(true)=>{
+            if let Err(e)=state.engine.connect_free(req.id.unwrap_or_default()).await{return error(&e)}
+        }
+        _=>return error("Нужно подтверждение")
+    }
+    Json(free::status())
 }

@@ -90,6 +90,9 @@ fn route_family(p: Protocol) -> bool {
 
 // A pairing reference selects profiles. Each protocol still authenticates independently.
 fn same_account(a: &ServerProfile, b: &ServerProfile) -> bool {
+    if crate::free::public(a) || crate::free::public(b) {
+        return crate::free::public(a) && crate::free::public(b);
+    }
     if a.id == b.id && !a.id.is_empty() {
         return true;
     }
@@ -305,26 +308,38 @@ impl VpnEngine {
             .clone();
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
-        let active_server = guard
-            .active_server_id
-            .as_ref()
-            .and_then(|id| {
-                guard
-                    .servers
-                    .iter()
-                    .find(|s| s.id == crate::xray::base_id(id))
-                    .cloned()
-            })
-            .or_else(|| {
-                cfg.selected_server_id.as_ref().and_then(|id| {
+        let active_public = guard
+            .routes
+            .iter()
+            .find(|s| crate::free::public(s) && Some(&s.id) == guard.active_server_id.as_ref())
+            .cloned()
+            .map(|mut s| {
+                s.credential.clear();
+                s.raw_uri = None;
+                s
+            });
+        let active_server = active_public.or_else(|| {
+            guard
+                .active_server_id
+                .as_ref()
+                .and_then(|id| {
                     guard
                         .servers
                         .iter()
                         .find(|s| s.id == crate::xray::base_id(id))
                         .cloned()
                 })
-            })
-            .or_else(|| guard.servers.first().cloned());
+                .or_else(|| {
+                    cfg.selected_server_id.as_ref().and_then(|id| {
+                        guard
+                            .servers
+                            .iter()
+                            .find(|s| s.id == crate::xray::base_id(id))
+                            .cloned()
+                    })
+                })
+                .or_else(|| guard.servers.first().cloned())
+        });
 
         let core_exe = singbox_exe_path();
         let installed = core_exe.exists();
@@ -985,7 +1000,9 @@ impl VpnEngine {
                 .await;
             if tests.get(&a.id).is_some_and(Option::is_some) {
                 if current(&self.inner.lock().unwrap_or_else(|e| e.into_inner())) {
-                    crate::care::remember(&a.id);
+                    if !crate::free::public(&a) {
+                        crate::care::remember(&a.id);
+                    }
                 }
                 return false;
             }
@@ -1137,7 +1154,9 @@ impl VpnEngine {
                 g.diagnostics = None;
             }
             g.route_status = report;
-            crate::care::remember(&next.id);
+            if !crate::free::public(&next) {
+                crate::care::remember(&next.id);
+            }
             if initial || switching || needs_exit {
                 crate::care::event(&format!(
                     "{} · {}",
@@ -1410,7 +1429,33 @@ impl VpnEngine {
     }
 
     pub async fn connect(&self, server_id: Option<String>) -> Result<(), String> {
-        let cfg = self
+        if server_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("free-"))
+        {
+            return Err("Откройте вкладку бесплатных серверов".into());
+        }
+        self.connect_inner(server_id, None).await
+    }
+    pub async fn connect_free(&self, id: String) -> Result<(), String> {
+        let candidate = crate::free::selection(&id).ok_or("Проверка устарела. Обновите список.")?;
+        if self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .vpn_status
+            != VpnStatus::Disconnected
+        {
+            return Err("Сначала отключите текущее соединение".into());
+        }
+        self.connect_inner(Some(id), Some(candidate)).await
+    }
+    async fn connect_inner(
+        &self,
+        server_id: Option<String>,
+        catalog: Option<(Vec<ServerProfile>, ServerProfile)>,
+    ) -> Result<(), String> {
+        let mut cfg = self
             .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -1440,7 +1485,10 @@ impl VpnEngine {
         } else {
             None
         };
-        let (all_servers, target_server) = {
+        let (all_servers, target_server) = if let Some((nodes, target)) = catalog {
+            cfg.allow_lan = false;
+            (nodes, Some(target))
+        } else {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let automatic = server_id.is_none() && cfg.auto_failover;
             let wanted = server_id.or_else(|| cfg.selected_server_id.clone());
@@ -1488,7 +1536,9 @@ impl VpnEngine {
         } else {
             &server
         };
-        routes.extend(crate::xray::variants(&all_servers, seed));
+        if !crate::free::public(&server) {
+            routes.extend(crate::xray::variants(&all_servers, seed));
+        }
         if let Some(saved) = auto_route
             && crate::xray::base_id(&saved) == server.id
             && let Some(variant) = routes.iter().find(|s| s.id == saved)
@@ -1691,6 +1741,14 @@ impl VpnEngine {
         Ok(())
     }
 
+    pub fn is_public(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_server_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("free-"))
+    }
     pub fn disconnect(&self) {
         if self
             .inner
@@ -2189,7 +2247,12 @@ impl VpnEngine {
         };
 
         if should_check_subs {
-            self.check_due_subscriptions();
+            if !cfg!(test) {
+                crate::free::schedule(false);
+            }
+            if !self.is_public() {
+                self.check_due_subscriptions();
+            }
         }
 
         if status != VpnStatus::Connected {

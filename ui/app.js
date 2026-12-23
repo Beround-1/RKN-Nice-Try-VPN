@@ -588,6 +588,12 @@
       coreAct?.classList.remove("hidden");
     }
 
+    const isFree = !!appState.active_server?.id?.startsWith("free-");
+    $("freeBanner").classList.toggle("hidden",!isFree);
+    if(isFree)$("btnReconnect").classList.add("hidden");
+    $("openFreeReserve").classList.toggle("hidden",isFree || !(st==="error" || (st==="connected" && !appState.exit_ip && appState.route_status?.some(line=>line.includes("нет ответа HTTPS")))));
+    $("returnPersonal").disabled=!appState.servers.length || st==="connecting";
+    $("freeExit").classList.toggle("hidden",st==="disconnected"||st==="connecting");
     // Hero orb
     const orb = $("powerOrbBtn");
     if (orb) orb.setAttribute("data-state", st);
@@ -618,6 +624,7 @@
     }
 
     // Telemetry tiles
+    if(isFree && titleEl && st==="connected")titleEl.textContent=appState.exit_ip?"Публичный выход":"Публичный · выход не подтверждён";
     const srv = appState.active_server;
     if ($("tileActiveServer")) $("tileActiveServer").textContent = srv ? srv.name : "Не выбран";
     if ($("tileActiveProto")) {
@@ -976,9 +983,12 @@
       connections: "viewConnections",
       traffic: "viewTraffic",
       care: "viewCare",
+      catalog: "viewCatalog",
     };
     Object.values(map).forEach((id) => $(id)?.classList.add("hidden"));
     $(map[view])?.classList.remove("hidden");
+    $("viewContainer").scrollTop=0;
+    if(view==="catalog")catalogAction("status");
     if(view==="care")loadCare();
   }
 
@@ -1097,7 +1107,82 @@
     }
   }
 
+  let catalog=null,catalogBusy=false,lastCatalog="";
+  const publicFilters=["countryFilter","protocolFilter","speedFilter","serviceFilter","sortPublic"];
+  function renderFree(){
+    const c=catalog;
+    if(!c)return;
+    const active=appState?.active_server?.id?.startsWith("free-");
+    $("catalogToggle").disabled=catalogBusy||!!active;
+    display("catalogToggle",c.enabled?"Отключить каталог":"Включить каталог");
+    $("catalogPanel").classList.toggle("hidden",!c.enabled);
+    if(!c.enabled){$("publicResults").replaceChildren();lastCatalog="";return}
+    const delay=Math.max(0,(c.started||0)+120-Math.floor(Date.now()/1000));
+    $("catalogRefresh").disabled=c.busy||catalogBusy||delay>0;
+    display("catalogRefresh",c.busy?"Проверка…":delay?"Повтор через "+delay+" с":"Проверить сейчас");
+    const fmt=t=>new Date(t*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+    display("catalogCount",c.busy?(c.total?"Проверено "+c.done+" из "+c.total:"Получаем списки…"):"Доступно "+c.rows.length+" · проверено "+c.done);
+    display("catalogDetail",[c.error,c.found?"Источников "+c.feeds+"/2 · записей "+c.found+" · подходят "+c.eligible:"",c.last?"Проверка "+fmt(c.last):"",c.next&&!c.busy?"Далее "+fmt(c.next):""].filter(Boolean).join("  ·  "));
+    const key=JSON.stringify([c.rows,c.busy,appState?.vpn_status,appState?.active_server?.id,publicFilters.map(id=>$(id).value)]);
+    if(lastCatalog===key)return;
+    lastCatalog=key;
+    const country=code=>{try{return new Intl.DisplayNames(["ru"],{type:"region"}).of(code)||code}catch{return code}};
+    for(const [id,field,label] of [["countryFilter","country","Все страны"],["protocolFilter","protocol","Все протоколы"]]){
+      const el=$(id),old=el.value,values=[...new Set(c.rows.map(r=>r[field]))].sort();
+      el.replaceChildren(new Option(label,""),...values.map(v=>new Option(field==="country"?country(v):v,v)));
+      if(values.includes(old))el.value=old;
+    }
+    const [co,proto,speed,service,sort]=publicFilters.map(id=>$(id).value);
+    const rows=c.rows.filter(r=>(!co||r.country===co)&&(!proto||r.protocol===proto)&&(r.kbps||0)>=Number(speed)&&(!service||r[service]));
+    rows.sort((a,b)=>sort==="ms"?a.ms-b.ms:(b[sort]||0)-(a[sort]||0)||a.ms-b.ms);
+    const list=$("publicResults");list.replaceChildren();
+    if(!rows.length){list.textContent=c.busy?"Ждём результатов проверки…":c.rows.length?"Нет совпадений. Измените фильтры.":"Нет проверенных серверов.";return;}
+    for(const r of rows){
+      const el=document.createElement("section");el.className="free-row";
+      const isActive=appState?.active_server?.id===r.id;
+      const tags=[["youtube","YouTube"],["discord","Discord"],["google","Google"]].map(([k,v])=>'<span class="'+(r[k]?"passed":"")+'">'+(r[k]?"✓ ":"— ")+v+'</span>').join("");
+      el.innerHTML='<div><strong>'+escHtml(country(r.country))+' · '+escHtml(r.protocol)+'</strong><div class="server-sub">'+(r.source?"NodesRadar":"Splate")+' · '+escHtml(r.id.slice(-5))+'</div></div><div><strong>'+r.ms+' мс</strong><div class="server-sub">'+(r.kbps==null?"Нет замера":(r.kbps/1000).toFixed(1)+" Мбит/с")+'</div></div><div><strong>'+r.rating+'%</strong><div class="server-sub">Замеров '+r.samples+'</div></div><button class="ghost-btn small"></button><div class="free-tags">'+tags+'</div>';
+      const button=el.querySelector("button");
+      button.textContent=isActive?"Отключить":"Подключить";
+      button.disabled=catalogBusy||(!isActive&&appState?.vpn_status!=="disconnected");
+      button.title=button.disabled?"Сначала отключите текущее соединение":"";
+      button.onclick=async()=>{
+        if(isActive){if(!window.confirm("Отключить VPN? Трафик может пойти напрямую."))return;await api("/api/vpn/disconnect","POST");await refreshState();renderFree();return}
+        if(!window.confirm("Подключиться через сторонний сервер? Его владелец может журналировать трафик. При включённом авторезерве смена узла возможна только внутри публичной группы до отключения."))return;
+        await catalogAction("connect",{id:r.id,confirm:true});
+      };
+      list.append(el);
+    }
+  }
+  async function catalogAction(action,extra={}){
+    if(catalogBusy)return;
+    catalogBusy=true;
+    try{
+      const data=await api("/api/catalog","POST",{action,...extra});
+      if(data.failed)return showLocalToast(data.failed,true);
+      catalog=data;
+      if(action==="connect"){manualChoice=null;await refreshState();switchView("tunnel")}
+    }catch{showLocalToast("Не удалось обновить каталог",true)}
+    finally{catalogBusy=false;renderFree()}
+  }
+  function bindFree(){
+    $("openFreeReserve").onclick=()=>switchView("catalog");
+    $("catalogToggle").onclick=()=>{
+      if(catalog?.enabled)return catalogAction("disable");
+      if(window.confirm("Разрешить загрузку публичных подписок и фоновые тесты сторонних узлов каждые 3 часа? Они могут видеть ваш IP. Личные ключи не передаются. Для подключения будет отдельное подтверждение."))catalogAction("enable",{confirm:true});
+    };
+    $("catalogRefresh").onclick=()=>catalogAction("refresh");
+    for(const id of publicFilters)$(id).onchange=renderFree;
+    setInterval(()=>{if(currentView==="catalog")catalogAction("status")},2500);
+    $("returnPersonal").onclick=async()=>{
+      if(!appState?.active_server?.id?.startsWith('free-'))return;
+      if(appState?.servers?.length){const r=await api("/api/vpn/connect","POST",{});if(!r.ok)showLocalToast(r.message,true);await refreshState()}
+    };
+    $("freeExit").onclick=async()=>{if(!window.confirm("Отключить VPN? До следующего подключения трафик может идти напрямую."))return;await api("/api/vpn/disconnect","POST");await refreshState();renderFree()};
+  }
+
   function bindEvents() {
+    bindFree();
     bindCare();
     // Window frame & resize
     $("titlebarDrag")?.addEventListener("mousedown", (e) => {
