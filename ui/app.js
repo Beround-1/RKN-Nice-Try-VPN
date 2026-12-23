@@ -1089,7 +1089,7 @@
       const button = event.currentTarget;
       const d = appState.diagnostics;
       const rows = (d?.paths || appState.route_status || []).map(line => {
-        const protocol = /^(AnyTLS|XHTTP|REALITY|VLESS)\b/i.exec(line)?.[1] || "VPN";
+        const protocol = /^(AnyTLS|Hysteria2|Trojan|XHTTP|REALITY|VLESS)\b/i.exec(line)?.[1] || "VPN";
         const core = /\b(sing-box|Xray|h2|HTTP\/1\.1)\b/i.exec(line)?.[1] || "";
         const status = /\b\d{1,6} мс(?: \/ (?:\d{1,6} мс|повтор не прошёл))?/.exec(line)?.[0] || (line.includes("TCP OK") ? "TCP OK" : "нет ответа");
         return [protocol, core, status].filter(Boolean).join(" · ");

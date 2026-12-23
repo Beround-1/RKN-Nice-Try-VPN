@@ -84,7 +84,7 @@ pub fn parse_single_uri(raw: &str) -> Result<ServerProfile, String> {
     let line = raw.trim();
     let lower = line.to_ascii_lowercase();
     let cleaned;
-    let line=if lower.starts_with("vless://") || lower.starts_with("anytls://") {
+    let line=if lower.starts_with("vless://") || lower.starts_with("anytls://") || lower.starts_with("trojan://") || lower.starts_with("hysteria2://") || lower.starts_with("hy2://") {
         cleaned=line.replace("&amp;", "&").replace(['\u{200b}','\u{feff}'],"");
         cleaned.as_str()
     }else{line};
@@ -117,6 +117,13 @@ pub fn parse_single_uri(raw: &str) -> Result<ServerProfile, String> {
         return Err("Unsupported URI scheme".to_string());
     };
 
+    if matches!(profile.protocol, Protocol::Trojan | Protocol::Hysteria2) {
+        let uri=Url::parse(line).map_err(|_|"Invalid link")?;
+        profile.pair_id=query_map(&uri).remove("pair").filter(|id|id.len()==32 && id.bytes().all(|c|c.is_ascii_hexdigit()));
+        if profile.pair_id.is_some() && (!profile.tls.enabled || profile.tls.insecure || profile.credential.is_empty()){
+            return Err("Paired profiles require verified TLS and credentials".into());
+        }
+    }
     profile.raw_uri = Some(line.to_string());
     if profile.name.trim().is_empty() {
         profile.name = format!("{} {}:{}", profile.protocol.label(), profile.host, profile.port);

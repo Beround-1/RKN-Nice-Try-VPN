@@ -80,32 +80,45 @@ pub struct ManualServerReq {
     pub wg_address: Option<String>,
 }
 
-// Explicit pairing references are selectors, never authentication credentials.
-// An unrelated AnyTLS profile cannot join an automatic VLESS group by name.
+fn is_paired_protocol(p: Protocol) -> bool {
+    matches!(p, Protocol::AnyTls | Protocol::Hysteria2 | Protocol::Trojan)
+}
+
+fn route_family(p: Protocol) -> bool {
+    p == Protocol::Vless || is_paired_protocol(p)
+}
+
+// A pairing reference selects profiles. Each protocol still authenticates independently.
 fn same_account(a: &ServerProfile, b: &ServerProfile) -> bool {
-    if a.id == b.id {
+    if a.id == b.id && !a.id.is_empty() {
         return true;
     }
     if a.credential.is_empty() || b.credential.is_empty() {
         return false;
     }
-    match (a.protocol, b.protocol) {
-        (Protocol::Vless, Protocol::Vless) => a.credential == b.credential,
-        (Protocol::AnyTls, Protocol::Vless) | (Protocol::Vless, Protocol::AnyTls) => {
-            let (v, t) = if a.protocol == Protocol::Vless {
-                (a, b)
-            } else {
-                (b, a)
-            };
-            let Some(id) = t.pair_id.as_deref() else {
-                return false;
-            };
-            let digest = Sha256::digest(format!("pair-v1:{}", v.credential).as_bytes());
-            id == hex::encode(&digest[..16]) && v.subscription_id == t.subscription_id
-        }
-        (Protocol::AnyTls, _) | (_, Protocol::AnyTls) => false,
-        _ => a.protocol != Protocol::Vless,
+    if !route_family(a.protocol) && !route_family(b.protocol) {
+        return true;
     }
+    if a.subscription_id != b.subscription_id {
+        return false;
+    }
+    if a.protocol == Protocol::Vless && b.protocol == Protocol::Vless {
+        return a.credential == b.credential;
+    }
+    let group = |s: &ServerProfile| {
+        if s.protocol == Protocol::Vless {
+            let digest = Sha256::digest(format!("pair-v1:{}", s.credential).as_bytes());
+            Some(hex::encode(&digest[..16]))
+        } else if is_paired_protocol(s.protocol) {
+            s.pair_id
+                .as_ref()
+                .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+                .map(|id| id.to_ascii_lowercase())
+        } else {
+            None
+        }
+    };
+    group(a).is_some_and(|id| Some(id) == group(b))
 }
 
 // A high second sample matters more than a lucky low first sample.
@@ -181,7 +194,7 @@ impl VpnEngine {
                 s.raw_uri = clean.raw_uri;
             }
             // Upgrade links imported before account pairing was introduced.
-            if s.protocol == Protocol::AnyTls
+            if is_paired_protocol(s.protocol)
                 && s.pair_id.is_none()
                 && let Some(uri) = &s.raw_uri
                 && let Ok(parsed) = crate::parser::parse_single_uri(uri)
@@ -390,8 +403,8 @@ impl VpnEngine {
         for mut srv in imported {
             if let Some(existing) = guard.servers.iter_mut().find(|s| {
                 s.id == srv.id
-                    || (srv.protocol == Protocol::AnyTls
-                        && s.protocol == Protocol::AnyTls
+                    || (is_paired_protocol(srv.protocol)
+                        && s.protocol == srv.protocol
                         && s.host == srv.host
                         && s.port == srv.port
                         && s.credential == srv.credential
@@ -929,7 +942,7 @@ impl VpnEngine {
         if optimize && next.is_none() {
             report.push("Ни один маршрут не прошёл две проверки HTTPS подряд".into());
         }
-        if matches!(a.protocol, Protocol::Vless | Protocol::AnyTls) {
+        if route_family(a.protocol) {
             for s in &nodes {
                 let status = match tests.remove(&s.id).flatten() {
                     Some(ms) => match &repeat {
@@ -946,7 +959,7 @@ impl VpnEngine {
         }
         if next.is_none() {
             nodes.retain(|s| crate::xray::base_id(&s.id) == s.id);
-            if cfg.vpn_mode != "tun" && matches!(a.protocol, Protocol::Vless | Protocol::AnyTls) {
+            if cfg.vpn_mode != "tun" && route_family(a.protocol) {
                 let mut jobs = tokio::task::JoinSet::new();
                 if let Some(tls) = nodes
                     .iter()
@@ -961,7 +974,11 @@ impl VpnEngine {
                         async move { check_server_https(&tls.host, tls.port).await.to_string() },
                     );
                 }
-                for s in nodes.into_iter().take(4) {
+                for s in nodes
+                    .into_iter()
+                    .filter(|s| s.protocol != Protocol::Hysteria2)
+                    .take(5)
+                {
                     jobs.spawn(async move {
                         let status = endpoint_check(&s.host, s.port).await;
                         format!("{} · {status}", crate::xray::label(&s))
@@ -1230,7 +1247,7 @@ impl VpnEngine {
                 .find(|s| Some(&s.id) == cfg.selected_server_id.as_ref())
                 .or(g.servers.first())
                 .ok_or("Сначала добавьте сервер")?;
-            let paired = matches!(a.protocol, Protocol::AnyTls | Protocol::Vless);
+            let paired = route_family(a.protocol);
             let nodes: Vec<_> = g
                 .servers
                 .iter()
@@ -1333,7 +1350,7 @@ impl VpnEngine {
 
         let mut routes = all_servers.clone();
         routes.sort_by_key(|s| (!same_account(&server, s), s.protocol != Protocol::AnyTls));
-        let seed = if server.protocol == Protocol::AnyTls {
+        let seed = if is_paired_protocol(server.protocol) {
             all_servers
                 .iter()
                 .find(|s| s.protocol == Protocol::Vless && same_account(&server, s))
@@ -1726,7 +1743,7 @@ impl VpnEngine {
             let Some(a) = g.routes.iter().find(|s| Some(&s.id) == active.as_ref()) else {
                 return vec![];
             };
-            if !matches!(a.protocol, Protocol::Vless | Protocol::AnyTls)
+            if !route_family(a.protocol)
                 || a.credential.is_empty()
                 || g.vpn_status != VpnStatus::Connected
             {
@@ -1742,9 +1759,12 @@ impl VpnEngine {
         let direct = async {
             let mut jobs = Vec::new();
             for s in &nodes {
+                let udp = s.protocol == Protocol::Hysteria2;
                 let (host, port, tun) = (s.host.clone(), s.port, cfg.vpn_mode == "tun");
                 jobs.push(tokio::spawn(async move {
-                    if tun {
+                    if udp {
+                        "UDP / QUIC"
+                    } else if tun {
                         "TUN"
                     } else {
                         endpoint_check(&host, port).await
@@ -2697,6 +2717,27 @@ fn score_requires_consistent_https() {
 
 #[cfg(test)]
 #[test]
+fn extra_protocol_pairing() {
+    let parse = crate::parser::parse_single_uri;
+    let mut h = parse(
+        "hy2://demo@example.com:443?sni=example.com&amp;pair=0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    let t = parse("trojan://other@example.com:443?pair=0123456789abcdef0123456789abcdef").unwrap();
+    assert!(same_account(&h, &t) && same_account(&t, &h));
+    h.subscription_id = Some("other".into());
+    assert!(!same_account(&h, &t));
+    h.subscription_id = None;
+    h.pair_id = None;
+    assert!(!same_account(&t, &h));
+    assert!(
+        parse("hy2://demo@example.com:443?insecure=1&pair=0123456789abcdef0123456789abcdef")
+            .is_err()
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn pairing_is_scoped() {
     let mut v = ServerProfile {
         id: "one".into(),
@@ -2723,7 +2764,7 @@ async fn live_triple() {
     assert!(std::env::var_os("VPN_TEST_DATA").is_some());
     let input = std::io::read_to_string(std::io::stdin()).unwrap();
     let profiles = parse_import_text(&input, None, None);
-    assert_eq!(profiles.len(), 3);
+    assert!(matches!(profiles.len(), 3 | 5));
     let t = profiles
         .iter()
         .find(|s| s.protocol == Protocol::AnyTls)
@@ -2770,14 +2811,28 @@ async fn live_triple() {
         }
         println!("route stale ping rejected, cold start WARP OK");
         engine.disconnect();
-        for failed in [None, Some(Protocol::AnyTls), Some(Protocol::Vless)] {
+        let mut cases = vec![
+            (None, Protocol::AnyTls),
+            (Some(Protocol::AnyTls), Protocol::Vless),
+            (Some(Protocol::Vless), Protocol::AnyTls),
+        ];
+        if profiles.len() == 5 {
+            cases.extend([
+                (Some(Protocol::AnyTls), Protocol::Hysteria2),
+                (Some(Protocol::Hysteria2), Protocol::Trojan),
+                (Some(Protocol::Trojan), Protocol::Hysteria2),
+            ]);
+        }
+        for (failed, expected) in cases {
             let mut nodes = profiles.clone();
             let mut id = t.id.clone();
             for n in &mut nodes {
-                if Some(n.protocol) == failed {
+                if failed.is_some() && n.protocol != expected {
                     n.host = "127.0.0.1".into();
                     n.port = free();
-                    id = n.id.clone();
+                    if Some(n.protocol) == failed {
+                        id = n.id.clone();
+                    }
                 }
             }
             engine.inner.lock().unwrap().servers = nodes;
@@ -2794,14 +2849,7 @@ async fn live_triple() {
                 .exit_ip
                 .is_some_and(|ip| ip.isp.as_deref() == Some("Cloudflare WARP"));
             println!("route failed={failed:?} selected={chosen:?} warp={warp}");
-            if !warp
-                || chosen
-                    != if failed == Some(Protocol::AnyTls) {
-                        Protocol::Vless
-                    } else {
-                        Protocol::AnyTls
-                    }
-            {
+            if !warp || chosen != expected {
                 return Err("route");
             }
             if failed.is_none() {
@@ -2822,7 +2870,8 @@ async fn live_triple() {
                     d.paths.len(),
                     d.paths.iter().filter(|p| p.contains(" мс")).count()
                 );
-                if d.paths.len() != 5 || !d.paths.iter().all(|p| p.contains(" мс")) {
+                if d.paths.len() != profiles.len() + 2 || !d.paths.iter().all(|p| p.contains(" мс"))
+                {
                     return Err("probes");
                 }
             }
