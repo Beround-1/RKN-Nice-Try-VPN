@@ -124,6 +124,23 @@ fn same_account(a: &ServerProfile, b: &ServerProfile) -> bool {
     group(a).is_some_and(|id| Some(id) == group(b))
 }
 
+fn auto_start<'a>(
+    selected: &ServerProfile,
+    servers: &'a [ServerProfile],
+    saved: Option<&str>,
+) -> Option<&'a ServerProfile> {
+    servers.iter().filter(|s| same_account(selected, s)).filter_map(|s| {
+        let hy2 = !crate::free::public(s) && s.protocol == Protocol::Hysteria2;
+        let remembered = saved.map(crate::xray::base_id) == Some(s.id.as_str());
+        (hy2 || remembered).then_some(((!hy2, !remembered, s.id != selected.id), s))
+    }).min_by_key(|(rank, _)| *rank).map(|(_, s)| s)
+}
+
+fn reserve_rank(s: &ServerProfile, score: u32, optimize: bool) -> (bool, u32) {
+    let priority = !optimize && !crate::free::public(s) && s.protocol == Protocol::Hysteria2;
+    (!priority, score)
+}
+
 // A high second sample matters more than a lucky low first sample.
 fn route_score(first: Option<u32>, second: Option<u32>, current: bool) -> Option<u32> {
     let worst = first?.max(second?);
@@ -1029,7 +1046,7 @@ impl VpnEngine {
                         second.get(&s.id).copied().flatten(),
                         s.id == a.id,
                     )?;
-                    Some((score, s))
+                    Some((reserve_rank(s, score, optimize), s))
                 })
                 .min_by_key(|(score, _)| *score)
                 .map(|(_, s)| s.clone())
@@ -1503,13 +1520,8 @@ impl VpnEngine {
                 })
                 .or_else(|| guard.servers.first().cloned());
             let saved = crate::care::preferred();
-            let preferred = picked.as_ref().and_then(|a| {
-                guard.servers.iter().find(|s| {
-                    automatic
-                        && same_account(a, s)
-                        && saved.as_deref().map(crate::xray::base_id) == Some(s.id.as_str())
-                })
-            });
+            let preferred = picked.as_ref().filter(|_| automatic)
+                .and_then(|a| auto_start(a, &guard.servers, saved.as_deref()));
             (guard.servers.clone(), preferred.cloned().or(picked))
         };
 
@@ -1527,7 +1539,11 @@ impl VpnEngine {
         self.stop_child_only();
 
         let mut routes = all_servers.clone();
-        routes.sort_by_key(|s| (!same_account(&server, s), s.protocol != Protocol::AnyTls));
+        routes.sort_by_key(|s| (
+            !same_account(&server, s),
+            reserve_rank(s, 0, false),
+            s.protocol != Protocol::AnyTls,
+        ));
         let seed = if is_paired_protocol(server.protocol) {
             all_servers
                 .iter()
@@ -2975,8 +2991,14 @@ fn extra_protocol_pairing() {
     .unwrap();
     let t = parse("trojan://other@example.com:443?pair=0123456789abcdef0123456789abcdef").unwrap();
     assert!(same_account(&h, &t) && same_account(&t, &h));
+    let nodes = [t.clone(), h.clone()];
+    assert_eq!(auto_start(&t, &nodes, Some(&t.id)).unwrap().protocol, Protocol::Hysteria2);
+    assert!(reserve_rank(&h, 400, false) < reserve_rank(&t, 10, false));
+    assert!(reserve_rank(&h, 400, true) > reserve_rank(&t, 10, true));
+    assert!(auto_start(&t, &nodes[..1], None).is_none());
     h.subscription_id = Some("other".into());
     assert!(!same_account(&h, &t));
+    assert!(auto_start(&t, std::slice::from_ref(&h), Some(&h.id)).is_none());
     h.subscription_id = None;
     h.pair_id = None;
     assert!(!same_account(&t, &h));
@@ -3061,6 +3083,21 @@ async fn live_triple() {
         }
         println!("route stale ping rejected, cold start WARP OK");
         engine.disconnect();
+        if profiles.len() == 5 {
+            engine.connect(None).await.map_err(|_| "auto start")?;
+            for _ in 0..100 {
+                if engine.snapshot(None).exit_ip.is_some() { break; }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let snap = engine.snapshot(None);
+            if snap.active_server.map(|s| s.protocol) != Some(Protocol::Hysteria2)
+                || snap.exit_ip.and_then(|i| i.isp).as_deref() != Some("Cloudflare WARP")
+            {
+                return Err("auto Hysteria2");
+            }
+            println!("route auto Hysteria2 WARP OK");
+            engine.disconnect();
+        }
         let mut cases = vec![
             (None, Protocol::AnyTls),
             (Some(Protocol::AnyTls), Protocol::Vless),

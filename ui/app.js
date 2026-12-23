@@ -690,6 +690,21 @@
     });
   }
 
+  function transportHint(lines) {
+    const tested = lines.filter(x => / · (?:нет ответа HTTPS|HTTPS (?:не прошёл|\d+ мс))/.test(x));
+    const udp = tested.filter(x => x.startsWith("Hysteria2 ·"));
+    const tcp = tested.filter(x => /^(?:XHTTP|REALITY|Trojan|AnyTLS) ·/.test(x));
+    const passed = x => /HTTPS \d+ мс/.test(x) && !x.includes("повтор не прошёл");
+    if (!udp.length || !tcp.length) return "";
+    if (udp.some(passed) && !tcp.some(passed)) {
+      return "HTTPS проходит через Hysteria2 (UDP). Проверенные TCP-маршруты не прошли тест. Для сравнения повторите проверку в другой сети.";
+    }
+    if (!udp.some(passed) && tcp.some(passed)) {
+      return "Hysteria2 не прошёл проверку. Есть рабочий TCP-маршрут. В этой сети возможны ограничения UDP.";
+    }
+    return "";
+  }
+
   function renderDiagnosticsStrip() {
     const el = $("diagnosticsStrip");
     if (!el || !appState) return;
@@ -706,8 +721,8 @@
       const lines = appState.route_status;
       const tcpFailed = lines.some(x => x.includes("TCP —") || x.includes("Ошибка DNS"));
       const tlsFailed = lines.some(x=>x.includes("HTTPS сервера —"));
-      const message = tlsFailed ? "Обычный HTTPS до сервера тоже не прошёл. Сравните результат через другую сеть и проверьте время Windows." : tcpFailed ? "Повторите подключение через точку доступа телефона." :
-        lines.some(x => x.includes("TCP OK")) ? "Порт доступен, но HTTPS через VPN не прошёл. Проверьте ключи и время Windows." : "";
+      const message = transportHint(lines) || (tlsFailed ? "Обычный HTTPS до сервера тоже не прошёл. Сравните результат через другую сеть и проверьте время Windows." : tcpFailed ? "Повторите подключение через точку доступа телефона." :
+        lines.some(x => x.includes("TCP OK")) ? "Порт доступен, но HTTPS через VPN не прошёл. Проверьте ключи и время Windows." : "");
       el.innerHTML = lines.map(line => '<div class="diag-metric"><strong>' + escHtml(line) + '</strong></div>').join("") +
         (message ? '<div class="tile-sub">' + escHtml(message) + '</div>' : "");
       return;
@@ -717,10 +732,12 @@
       return;
     }
     el.classList.remove("hidden");
+    const hint = transportHint(d.paths || []);
     const ipTxt = d.exit_ip
       ? `${d.exit_ip.ip} (${countryCodeToFlag(d.exit_ip.country_code)} ${d.exit_ip.country || ""})`
       : "—";
     el.innerHTML = `
+      ${hint ? '<div class="tile-sub">' + escHtml(hint) + '</div>' : ""}
       ${(d.paths || []).map(path => '<div class="diag-metric"><strong>' + escHtml(path) + '</strong></div>').join("")}
       <div class="diag-metric"><span>Скорость загрузки</span><strong>${d.speed_dl_mbps != null ? `${d.speed_dl_mbps} Мбит/с` : "—"}</strong></div>
       <div class="diag-metric"><span>Отклик Cloudflare</span><strong>${d.latency_ms != null ? `${d.latency_ms} мс` : "—"}${d.trace_colo ? ` (${escHtml(d.trace_colo)})` : ""}</strong></div>
