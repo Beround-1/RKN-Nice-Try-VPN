@@ -984,6 +984,9 @@ impl VpnEngine {
                 .clash_urltest_batch(port, std::slice::from_ref(&a))
                 .await;
             if tests.get(&a.id).is_some_and(Option::is_some) {
+                if current(&self.inner.lock().unwrap_or_else(|e| e.into_inner())) {
+                    crate::care::remember(&a.id);
+                }
                 return false;
             }
             tests.extend(self.clash_urltest_batch(port, &nodes[1..]).await);
@@ -1064,8 +1067,29 @@ impl VpnEngine {
                     report.push(line)
                 }
             }
+            let mut dns_issue = report.iter().any(|line| line.contains("Ошибка DNS"));
+            if !dns_issue && a.host.parse::<std::net::IpAddr>().is_err() && cfg.vpn_mode == "tun" {
+                dns_issue = !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        tokio::net::lookup_host((a.host.as_str(), a.port))
+                    )
+                    .await,
+                    Ok(Ok(_))
+                );
+            }
+            if dns_issue {
+                report.push(
+                    "Windows не разрешает имя сервера. Проверьте DNS и подключение к сети.".into(),
+                )
+            }
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if current(&g) {
+                crate::care::event(if dns_issue {
+                    "Ошибка DNS сервера"
+                } else {
+                    "Нет ответа HTTPS"
+                });
                 g.exit_ip = None;
                 if optimize || g.diagnostics.as_ref().is_some_and(|d| d.exit_ip.is_some()) {
                     g.diagnostics = None;
@@ -1113,6 +1137,18 @@ impl VpnEngine {
                 g.diagnostics = None;
             }
             g.route_status = report;
+            crate::care::remember(&next.id);
+            if initial || switching || needs_exit {
+                crate::care::event(&format!(
+                    "{} · {}",
+                    if switching {
+                        "Резерв"
+                    } else {
+                        "HTTPS доступен"
+                    },
+                    next.protocol.label()
+                ));
+            }
         }
         if switching {
             self.push_toast(
@@ -1261,6 +1297,7 @@ impl VpnEngine {
             }
         };
 
+        crate::care::track(&child);
         let mut ready = false;
         for _ in 0..20 {
             if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
@@ -1395,8 +1432,17 @@ impl VpnEngine {
             return Err(msg.to_string());
         }
 
+        if cfg.auto_failover && server_id.is_none() && !cfg!(test) {
+            let _ = tokio::task::spawn_blocking(crate::care::network).await;
+        }
+        let auto_route = if server_id.is_none() && cfg.auto_failover {
+            crate::care::preferred()
+        } else {
+            None
+        };
         let (all_servers, target_server) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let automatic = server_id.is_none() && cfg.auto_failover;
             let wanted = server_id.or_else(|| cfg.selected_server_id.clone());
             let picked = wanted
                 .as_ref()
@@ -1408,7 +1454,15 @@ impl VpnEngine {
                         .cloned()
                 })
                 .or_else(|| guard.servers.first().cloned());
-            (guard.servers.clone(), picked)
+            let saved = crate::care::preferred();
+            let preferred = picked.as_ref().and_then(|a| {
+                guard.servers.iter().find(|s| {
+                    automatic
+                        && same_account(a, s)
+                        && saved.as_deref().map(crate::xray::base_id) == Some(s.id.as_str())
+                })
+            });
+            (guard.servers.clone(), preferred.cloned().or(picked))
         };
 
         let Some(mut server) = target_server else {
@@ -1435,6 +1489,12 @@ impl VpnEngine {
             &server
         };
         routes.extend(crate::xray::variants(&all_servers, seed));
+        if let Some(saved) = auto_route
+            && crate::xray::base_id(&saved) == server.id
+            && let Some(variant) = routes.iter().find(|s| s.id == saved)
+        {
+            server = variant.clone();
+        }
         let (mut sb_cfg, mut loaded_ids) = build_singbox_config(&routes, &server, &cfg);
         let xray = match crate::xray::prepare(&mut sb_cfg, &routes).or_else(|err| {
             if routes.len() == all_servers.len() {
@@ -1442,6 +1502,12 @@ impl VpnEngine {
             }
             self.push_log(format!("Дополнительные режимы недоступны. {err}"));
             routes = all_servers.clone();
+            if let Some(base) = all_servers
+                .iter()
+                .find(|s| s.id == crate::xray::base_id(&server.id))
+            {
+                server = base.clone();
+            }
             (sb_cfg, loaded_ids) = build_singbox_config(&routes, &server, &cfg);
             crate::xray::prepare(&mut sb_cfg, &routes)
         }) {
@@ -1548,6 +1614,7 @@ impl VpnEngine {
             .spawn()
             .map_err(|e| format!("Failed spawning sing-box: {e}"))?;
 
+        crate::care::track(&child);
         if let Some(stdout) = child.stdout.take() {
             let eng = self.clone();
             std::thread::spawn(move || {
@@ -1625,6 +1692,15 @@ impl VpnEngine {
     }
 
     pub fn disconnect(&self) {
+        if self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .child
+            .is_some()
+        {
+            crate::care::event("Отключено");
+        }
         self.stop_child_only();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.proxy_applied || guard.kill_switch_blocked {
@@ -2030,9 +2106,32 @@ impl VpnEngine {
             rt.block_on(async move {
                 let monitor = eng.clone();
                 tokio::spawn(async move {
+                    let mut poll = 0u32;
                     while !monitor.stop_flag.load(Ordering::Relaxed) {
+                        let before = now_unix_secs();
                         tokio::time::sleep(Duration::from_secs(12)).await;
-                        monitor.check_routes(false).await;
+                        let wake = now_unix_secs().saturating_sub(before) > 24;
+                        let changed = if (wake || poll % 10 == 0) && !cfg!(test) {
+                            tokio::task::spawn_blocking(crate::care::network)
+                                .await
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        poll = poll.wrapping_add(1);
+                        if wake || changed {
+                            let mut g = monitor.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.vpn_status == VpnStatus::Connected {
+                                g.exit_ip = None;
+                                g.diagnostics = None;
+                                crate::care::event(if wake {
+                                    "Выход из сна · проверка"
+                                } else {
+                                    "Сеть изменилась · проверка"
+                                });
+                            }
+                        }
+                        monitor.check_routes(wake || changed).await;
                     }
                 });
                 while !eng.stop_flag.load(Ordering::Relaxed) {
@@ -2058,6 +2157,7 @@ impl VpnEngine {
                     VpnStatus::Connected | VpnStatus::Connecting
                 );
                 if was_active {
+                    crate::care::event("Ядро остановилось");
                     let msg = format!("sing-box exited unexpectedly ({exit_status})");
                     warn!("{msg}");
                     guard.vpn_status = VpnStatus::Error;
@@ -2951,6 +3051,15 @@ async fn live_triple() {
                     return Err("hot switch");
                 }
                 println!("route double HTTPS and same process OK");
+                if std::env::var_os("RKN_GAME_TEST").is_some() {
+                    let port = engine.snapshot(None).config.mixed_port;
+                    let result =
+                        tokio::time::timeout(Duration::from_secs(20), crate::care::game(port))
+                            .await
+                            .ok()
+                            .flatten();
+                    println!("route game {result:?}");
+                }
                 let d = engine.run_diagnostics().await;
                 println!(
                     "paths {} success {}",
@@ -2990,6 +3099,10 @@ async fn live_subscription() {
     }
     assert_eq!(engine.snapshot(None).servers.len(), 5);
     engine.inner.lock().unwrap().servers[0].favorite = true;
+    let summary = crate::care::health(url.trim())
+        .await
+        .expect("service status");
+    assert!(summary["web"] == true && summary["extra"] == true && summary["anytls"] == true);
     for _ in 0..2 {
         let sub = engine
             .add_or_refresh_subscription(url.into(), None, None)

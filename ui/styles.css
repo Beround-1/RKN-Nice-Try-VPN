@@ -645,3 +645,19 @@ body.is-maximized .resize-edge, body.is-maximized .resize-corner { display: none
   box-shadow: var(--shadow); color: var(--text-primary);
 }
 .toast.error { border-color: var(--danger); color: var(--danger); }
+
+.care-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:12px }
+.care-grid .glass-panel { min-width:0;display:flex;align-items:flex-start;flex-direction:column;gap:10px;padding:16px }
+.care-grid h4,.care-grid p {margin:0}
+.care-grid p,.care-grid output,.care-row,#careHistory {font-size:12px;line-height:1.55}
+.care-grid p,#careHistory time,.care-metrics span {color:var(--text-secondary)}
+.care-grid output {white-space:pre-line;overflow-wrap:anywhere;max-width:100%}
+.care-grid output:empty {display:none}
+.care-grid .panel-head,.care-metrics,#careHistory {width:100%}
+.care-full {grid-column:1/-1}
+.care-metrics,.care-row {display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.care-metrics span {background:var(--bg-row);flex:1;padding:10px;border-radius:9px;font-size:12px}
+.care-metrics strong {display:block;font-size:21px;color:var(--accent);font-variant-numeric:tabular-nums}
+#careHistory div {padding:6px 0;border-top:1px solid var(--border-subtle);display:flex;gap:20px;flex-wrap:wrap}
+#careRate {width:85px}
+#careApp {width:165px}

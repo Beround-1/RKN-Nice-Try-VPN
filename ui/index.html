@@ -110,6 +110,9 @@
               </span>
               <span id="navConnsCount" class="nav-count">0</span>
             </button>
+            <button class="nav-item" data-view="care">
+              <span class="nav-left"><svg viewBox="0 0 16 16" fill="none"><path d="M8 1 14 4v4q0 4-6 7Q2 12 2 8V4Z M5 8l2 2 4-4" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>Состояние сети</span>
+            </button>
             <button class="nav-item" data-view="traffic">
               <span class="nav-left">
                 <svg viewBox="0 0 16 16" fill="none"><path d="M3 13V8.5M6.3 13V5M9.7 13V7M13 13V3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
@@ -406,6 +409,42 @@
               </div>
             </div>
 
+            <div id="viewCare" class="view-pane hidden">
+              <div class="panel-head"><h3>Состояние сети</h3><button class="ghost-btn small" id="careRefresh">Обновить</button></div>
+              <div class="care-grid">
+                <section class="glass-panel">
+                  <h4>Сервер VPN</h4>
+                  <div class="care-metrics"><span>Процессор<strong id="careCpu">—</strong></span><span>Память<strong id="careRam">—</strong></span></div>
+                  <output id="careServer" aria-live="polite">Загрузка сводки…</output>
+                </section>
+                <section class="glass-panel">
+                  <h4>Восстановление</h4>
+                  <output id="careNetwork"></output>
+                  <p>После сна клиент проверит HTTPS. Авторезерв выберет доступный профиль. Настройки восстанавливаются автоматически при повреждении файла.</p>
+                  <button class="ghost-btn small" id="careStartup">Автозапуск и подключение</button>
+                </section>
+                <section class="glass-panel">
+                  <h4>Игровая диагностика</h4>
+                  <p>12 запросов UDP через ядро VPN к Cloudflare STUN. Измеряется доступность этого пути. Игры с прямым маршрутом идут отдельно.</p>
+                  <button class="ghost-btn small" id="careGame">Измерить задержку и потери</button>
+                  <output id="careGameOut" aria-live="polite"></output>
+                </section>
+                <section class="glass-panel">
+                  <h4>IPv4, IPv6 и DNS</h4>
+                  <p>Тест сравнит прокси с системным выходом. Cloudflare может увидеть ваш IP, bash.ws — адреса DNS-резолверов. Проверяйте только по желанию.</p>
+                  <button class="ghost-btn small" id="carePrivacy">Проверить маршруты</button>
+                  <output id="carePrivacyOut" aria-live="polite"></output>
+                </section>
+                <section class="glass-panel care-full">
+                  <div class="panel-head"><h4>Лимит отдачи Windows</h4><button id="careRouting" class="ghost-btn small">Маршруты приложений</button></div>
+                  <p>Нужны права администратора. Правило QoS действует для всех процессов с этим именем до снятия или перезагрузки Windows. На загрузку не влияет.</p>
+                  <div class="care-row"><input class="text-input" id="careApp" maxlength="100" aria-label="Имя приложения" placeholder="game.exe"><input id="careRate" type="number" class="text-input" min="1" max="10000" aria-label="Мбит/с" value="10"><span>Мбит/с</span>
+                  <button class="ghost-btn small" id="careApply">Применить</button><button class="ghost-btn small" id="careRemove">Снять</button></div>
+                  <output id="careQoSOut" aria-live="polite"></output>
+                </section>
+                <section class="glass-panel care-full"><h4>История соединения</h4><p>Последние 60 событий на этом компьютере</p><div id="careHistory"></div></section>
+              </div>
+            </div>
             <!-- View: Traffic Ledger -->
             <div id="viewTraffic" class="view-pane hidden">
               <div class="traffic-header">

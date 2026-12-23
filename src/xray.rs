@@ -200,6 +200,7 @@ pub fn prepare(cfg: &mut Value, servers: &[ServerProfile]) -> Result<Option<Brid
             .spawn()
             .map_err(|e| format!("Xray: {e}"))?,
     );
+    crate::care::track(&bridge.0);
     serde_json::to_writer(bridge.0.stdin.take().ok_or("Xray stdin")?, &config)
         .map_err(|e| e.to_string())?;
     let port = ins[0]["port"].as_u64().unwrap() as u16;

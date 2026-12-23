@@ -118,7 +118,9 @@ impl AppConfig {
                 }
             }
         }
-        let cfg = Self::default();
+        let mut cfg=std::fs::read(path.with_extension("previous.json")).ok()
+            .and_then(|b|serde_json::from_slice::<Self>(&b).ok()).unwrap_or_default();
+        cfg.sanitize();
         let _ = cfg.save();
         cfg
     }
@@ -130,12 +132,7 @@ impl AppConfig {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json.as_bytes())?;
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
-        std::fs::rename(&tmp, &path)?;
+        save_with_backup(&path,json.as_bytes())?;
         Ok(())
     }
 
@@ -374,6 +371,10 @@ pub fn app_data_dir() -> PathBuf {
 }
 
 pub fn config_file_path() -> PathBuf {
+    #[cfg(test)]
+    if std::env::var_os("VPN_TEST_DATA").is_some() {
+        return app_data_dir().join("config.json");
+    }
     if let Some(proj) = ProjectDirs::from("com", "aether", "AetherVPN") {
         return proj.config_dir().join("config.json");
     }
@@ -437,4 +438,32 @@ pub fn webview_data_dir() -> PathBuf {
 
 pub fn bandwidth_file_path() -> PathBuf {
     app_data_dir().join("bandwidth.json")
+}
+
+fn save_with_backup(path:&std::path::Path,json:&[u8])->anyhow::Result<()> {
+    static WRITE:std::sync::Mutex<()>=std::sync::Mutex::new(());
+    let _lock=WRITE.lock().unwrap_or_else(|e|e.into_inner());
+    let tmp=path.with_extension("json.tmp");
+    if let Ok(previous)=std::fs::read(path){
+        if previous==json{return Ok(())}
+        if serde_json::from_slice::<AppConfig>(&previous).is_ok(){
+            std::fs::write(&tmp,previous)?;
+            std::fs::rename(&tmp,path.with_extension("previous.json"))?;
+        }
+    }
+    std::fs::write(&tmp,json)?;
+    std::fs::rename(tmp,path)?;
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn backup_survives_corruption(){
+    let path=std::env::temp_dir().join(format!("rkn-test-{}.json",std::process::id()));
+    save_with_backup(&path,b"{}").unwrap();
+    save_with_backup(&path,b"{ }").unwrap();
+    std::fs::write(&path,b"broken").unwrap();
+    save_with_backup(&path,b"{}").unwrap();
+    let backup=path.with_extension("previous.json");
+    assert_eq!(std::fs::read(&backup).unwrap(),b"{}");
+    std::fs::remove_file(path).unwrap();std::fs::remove_file(backup).unwrap();
 }

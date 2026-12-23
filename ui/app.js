@@ -140,6 +140,7 @@
 
   let appState = null;
   let currentView = "tunnel";
+  let manualChoice = null;
   let selectedGroup = "all";
   let searchQuery = "";
   let showCurveDown = true;
@@ -974,9 +975,11 @@
       routing: "viewRouting",
       connections: "viewConnections",
       traffic: "viewTraffic",
+      care: "viewCare",
     };
     Object.values(map).forEach((id) => $(id)?.classList.add("hidden"));
     $(map[view])?.classList.remove("hidden");
+    if(view==="care")loadCare();
   }
 
   async function refreshState() {
@@ -1035,7 +1038,67 @@
   }
 
   /* Event Bindings */
+  const care = (action,params={}) => api("/api/care","POST",{action,...params});
+  const display = (id,value) => { $(id).textContent=value; };
+  let refreshingCare=false;
+  async function loadCare(){
+    if(refreshingCare || currentView!=="care")return;
+    refreshingCare=true;
+    try {
+      const h=await care("history");
+      if(h?.history){
+        display("careNetwork", [h.identified ? (h.saved?"Маршрут сети запомнен":"Ожидаем рабочий маршрут"):"Сеть не определена",h.backup?"Копия настроек сохранена":"Копия появится при изменении настроек"].join("\n"));
+        $("careHistory").replaceChildren(...h.history.map(([ts,line])=>{
+          const row=document.createElement("div"),date=document.createElement("time");
+          date.textContent=new Date(ts*1000).toLocaleString();
+          row.append(date,document.createTextNode(line));return row;
+        }));
+      }
+      const s=await care("health");
+      const fresh=s && Math.abs(Date.now()/1000-s.at)<180;
+      display("careCpu",fresh?s.cpu+"%":"—"); display("careRam",fresh?s.ram+"%":"—");
+      const label=(name,ok)=>name+" · "+(ok==null?"нет данных":ok?"ОК":"проверьте");
+      display("careServer",fresh?[label("Проверка VPN",s.probe),label("Веб-вход",s.web),label("AnyTLS",s.anytls),label("Hysteria2 и Trojan",s.extra),new Date(s.at*1000).toLocaleTimeString()].join("\n"):s?"Данные устарели. Проверьте время Windows.":"Нет сводки. Нужна доступная личная подписка.");
+    }catch{display("careServer","Нет ответа клиента");}finally{refreshingCare=false;}
+  }
+  function bindCare(){
+    $("careStartup").onclick=()=>$("btnSettings").click();
+    $("careRouting").onclick=()=>switchView("routing");
+    $("careRefresh").onclick=loadCare;
+    setInterval(loadCare,60000);
+    for(const kind of ["Game","Privacy"]){
+      const button=$("care"+kind),out=button.id+"Out";
+      button.onclick=async()=>{
+        if(appState?.vpn_status!=="connected")return display(out,"Сначала подключите VPN");
+        if(kind==="Privacy"&&!window.confirm("Запустить системные запросы к Cloudflare и проверку DNS через bash.ws? При обходе VPN возможна передача вашего IP."))return;
+        button.disabled=true;display(out,"Проверяем…");
+        try {
+          const r=await care(kind.toLowerCase());
+          if(!r)return display(out,"Нет результата. Проверьте подключение и поддержку UDP.");
+          if(kind==="Game"){
+            display(out,r.ok?"Средняя задержка "+r.avg+" мс · джиттер "+(r.jitter??"—")+" мс\nБез ответа "+(r.sent-r.ok)+" из "+r.sent+" ("+Math.round(100*(1-r.ok/r.sent))+"%)":"Нет ответов UDP. Возможна фильтрация или отсутствие поддержки UDP.");
+          }else{
+            const state=v=>v===true?"WARP":v===false?"вне WARP":"нет данных";
+            display(out,["Прокси · "+state(r.proxy),"IPv4 Windows · "+state(r.v4),"IPv6 Windows · "+state(r.v6),r.v4===false||r.v6===false?"Есть выход вне WARP. Проверьте TUN и исключения.":"Недоступный маршрут не подтверждает защиту.",r.dns?"DNS · проверьте, нет ли провайдера в списке\n"+r.dns.join("\n"):"Нет данных о DNS-резолверах"].join("\n"));
+          }
+        }catch{display(out,"Проверка не завершена");}finally{button.disabled=false;}
+      };
+    }
+    for(const remove of [false,true]){
+      const btn=$(remove?"careRemove":"careApply");
+      btn.onclick=async()=>{
+        const app=$("careApp").value.trim(),rate=remove?0:Number($("careRate").value);
+        if(!/^[a-z0-9._ -]+\.exe$/i.test(app)||!Number.isInteger(rate)||(!remove&&rate<1)||rate>10000)return display("careQoSOut","Укажите имя .exe и целый лимит от 1 до 10 000 Мбит/с");
+        if(!window.confirm((remove?"Снять ограничение для ":"Изменить исходящую скорость для ")+app+" в Windows?"))return;
+        btn.disabled=true;
+        try{const r=await care("qos",{app,rate});display("careQoSOut",r?.ok?(remove?"Ограничение снято":"Лимит применён"):"Не удалось изменить QoS. Проверьте права администратора и поддержку NetQoS.");}
+        catch{display("careQoSOut","Нет ответа Windows");}finally{btn.disabled=false;}
+      };
+    }
+  }
+
   function bindEvents() {
+    bindCare();
     // Window frame & resize
     $("titlebarDrag")?.addEventListener("mousedown", (e) => {
       if (e.target.closest("input, button")) return;
@@ -1143,7 +1206,9 @@
       if (st === "connected" || st === "connecting") {
         await api("/api/vpn/disconnect", "POST");
       } else {
-        await api("/api/vpn/connect", "POST", {});
+        const id=manualChoice && appState?.servers?.some(s=>s.id===manualChoice) ? manualChoice : null;
+        const result=await api("/api/vpn/connect", "POST", {server_id:id});
+        if(result.ok)manualChoice=null;
       }
       await refreshState();
     };
@@ -1311,6 +1376,7 @@
       if (connSrv) {
         e.stopPropagation();
         const id = connSrv.getAttribute("data-connect-srv");
+        manualChoice=null;
         await api("/api/vpn/connect", "POST", { server_id: id });
         await refreshState();
         return;
@@ -1318,6 +1384,7 @@
       const selSrv = e.target.closest("[data-select-srv]");
       if (selSrv) {
         const id = selSrv.getAttribute("data-select-srv");
+        manualChoice = appState?.vpn_status==="connected" ? null : id;
         await api(`/api/vpn/servers/${encodeURIComponent(id)}/select`, "POST");
         await refreshState();
         return;

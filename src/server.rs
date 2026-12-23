@@ -23,6 +23,7 @@ use crate::{
 
 #[derive(Clone)]
 struct ServerState {
+    port:u16,
     config: Arc<RwLock<AppConfig>>,
     engine: VpnEngine,
     bandwidth: Arc<BandwidthTracker>,
@@ -38,6 +39,7 @@ pub async fn start_server(
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let state = ServerState {
+        port,
         config,
         engine,
         bandwidth,
@@ -54,6 +56,7 @@ pub async fn start_server(
         .route("/qrcode.min.js", get(serve_qrcode))
         .route("/theme-art/{name}", get(serve_theme_art))
         .route("/api/state", get(get_state))
+        .route("/api/care",post(care_action))
         .route("/api/settings", post(update_settings))
         .route("/api/vpn/connect", post(vpn_connect))
         .route("/api/vpn/disconnect", post(vpn_disconnect))
@@ -757,4 +760,41 @@ async fn open_external_url(Json(req): Json<OpenUrlReq>) -> (StatusCode, Json<Act
             .spawn();
     }
     ActionResp::ok_msg("Opened")
+}
+
+#[derive(Deserialize)]
+struct CareAction {
+    action:String,
+    app:Option<String>,
+    rate:Option<u32>
+}
+
+async fn care_action(State(state):State<ServerState>,headers:axum::http::HeaderMap,Json(req):Json<CareAction>)->Json<serde_json::Value>{
+    use serde_json::{json,Value};
+    use crate::care;
+    let fail=||Json(Value::Null);
+    if headers.get("origin").and_then(|v|v.to_str().ok())!=Some(format!("http://127.0.0.1:{}",state.port).as_str()){return fail()}
+    if req.action=="history"{return Json(care::history())}
+    if req.action=="qos" {
+        let (Some(app),Some(rate))=(req.app,req.rate)else{return fail()};
+        let ok=tokio::task::spawn_blocking(move||care::qos(app,rate)).await.unwrap_or(false);
+        return Json(json!({"ok":ok}))
+    }
+    let snap=state.engine.snapshot(None);
+    if req.action=="health"{
+        let active=snap.active_server.as_ref().and_then(|s|s.subscription_id.as_ref());
+        let url=snap.subscriptions.iter().find(|s|active.is_none_or(|a|a==&s.id)&&s.url.contains("/rkn-sub/")).map(|s|s.url.clone());
+        let Some(url)=url else{return fail()};
+        return Json(care::health(&url).await.unwrap_or_default())
+    }
+    if snap.vpn_status!=crate::models::VpnStatus::Connected{return fail()}
+    let port=snap.config.mixed_port;
+    let result=match req.action.as_str(){
+        "game"=>tokio::time::timeout(std::time::Duration::from_secs(18),care::game(port)).await.ok().flatten(),
+        "privacy"=>care::privacy(port).await,
+        _=>None
+    };
+    let after=state.engine.snapshot(None);
+    if after.connected_since!=snap.connected_since || after.active_route!=snap.active_route{return fail()}
+    Json(result.unwrap_or_default())
 }

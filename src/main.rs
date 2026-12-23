@@ -3,6 +3,7 @@
 
 mod bandwidth;
 mod config;
+mod care;
 mod icon;
 mod models;
 mod mode;
@@ -29,6 +30,7 @@ use crate::{
 };
 
 fn main() -> anyhow::Result<()> {
+    if care::watcher(){return Ok(())}
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("aether_vpn=info,warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -43,6 +45,7 @@ fn main() -> anyhow::Result<()> {
         Ok(connect)=>connect,
         Err(e)=>{rfd::MessageDialog::new().set_title("Режим VPN").set_description(e.to_string()).show();false}
     };
+    care::start_watcher();
     let config = Arc::new(RwLock::new(cfg));
     let bandwidth = Arc::new(BandwidthTracker::load());
     let update_info: Arc<RwLock<Option<UpdateBannerInfo>>> = Arc::new(RwLock::new(None));
