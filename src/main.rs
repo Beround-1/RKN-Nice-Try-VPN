@@ -17,6 +17,7 @@ mod updater;
 mod vpn_engine;
 mod window;
 mod xray;
+mod zapret;
 
 use std::sync::{Arc, RwLock};
 
@@ -31,6 +32,9 @@ use crate::{
 };
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref()==Some("--zapret-worker") {
+        return zapret::worker();
+    }
     if care::watcher(){return Ok(())}
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("aether_vpn=info,warn"));

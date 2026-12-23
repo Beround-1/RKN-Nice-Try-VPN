@@ -119,7 +119,7 @@ fn persist(s: &Stats) -> bool {
 pub fn public(s: &ServerProfile) -> bool {
     s.id.starts_with("free-")
 }
-fn public_ip(ip: Ipv4Addr) -> bool {
+pub(crate) fn public_ip(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     !matches!(a, 0 | 10 | 127 | 224..=255)
         && !ip.is_private()

@@ -554,14 +554,27 @@
     const busy = st === "connecting";
     const active = st === "connected";
     $("btnModeSwitch").textContent = tun && admin ? "Выключить TUN" : "Включить TUN";
-    $("btnModeSwitch").disabled = busy;
-    $("btnModePill").disabled = busy;
+    const zapret=appState.core.zapret || "off";
+    const hasZapret=zapret!=="off";
+    const publicNode=appState.active_server?.id?.startsWith("free-");
+    const zbtn=$("btnZapret");
+    zbtn.textContent=({active:"Выключить Zapret",starting:"Отменить запуск Zapret",stopping:"Остановка Zapret…"})[zapret] || "Включить Zapret";
+    zbtn.setAttribute("aria-pressed",String(zapret==="active"));
+    zbtn.disabled=zapret==="stopping" || (!hasZapret && (tun||busy||publicNode||!appState.active_server));
+    zbtn.title=tun?"Сначала выключите TUN":publicNode?"Выберите личный VPN":"Только TCP 443 к IPv4 личного сервера. Не меняет внешний IP.";
+    $("btnModeSwitch").disabled = busy||hasZapret;
+    $("btnModePill").disabled = busy||hasZapret;
     $("btnUserMode").classList.toggle("hidden", !admin && !tun);
     $("btnUserMode").textContent = admin ? "Без прав администратора" : "Вернуться к прокси";
-    $("btnUserMode").disabled = busy;
+    $("btnUserMode").disabled = busy||hasZapret;
     $("btnReconnect").classList.toggle("hidden", !active && st !== "error");
     $("modeStatus").textContent = (active && tun ? "TUN включён" : "TUN выключен") + " · " + (admin ? "Права администратора" : "Обычные права");
     $("modeDescription").textContent = tun ? (admin ? (active ? "Маршрутизация через виртуальный адаптер" : "Выбран TUN. Адаптер запустится при подключении.") : "Для запуска TUN подтвердите запрос Windows.") : "Системный прокси для приложений, которые его поддерживают.";
+
+    if(hasZapret) {
+      $("modeStatus").textContent+=" · Zapret "+(zapret==="active"?"включён":zapret==="starting"?"запускается":"выключается");
+      $("modeDescription").textContent="TCP 443 к серверу, выбранному при запуске. Для TUN и публичных узлов выключите Zapret.";
+    }
 
     // Sidebar status & counts
     if ($("navVpnBadge")) {
@@ -1225,6 +1238,9 @@
     $("btnWinMax")?.addEventListener("click", () => ipc("toggle_maximize"));
     $("btnWinClose")?.addEventListener("click", () => ipc("close"));
     const toggleMode = () => ipc(appState?.config?.vpn_mode === "tun" && appState?.core?.is_admin ? "mode_proxy" : "mode_tun");
+    $("btnZapret").addEventListener("click",()=>{
+      ipc(["active","starting"].includes(appState?.core?.zapret)?"zapret_off":"zapret_on");
+    });
     $("btnModeSwitch").addEventListener("click", toggleMode);
     $("btnModePill").addEventListener("click", toggleMode);
     $("btnUserMode").addEventListener("click", () => ipc("mode_proxy"));

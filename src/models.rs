@@ -218,6 +218,7 @@ pub struct CoreStatus {
     pub path: String,
     pub is_admin: bool,
     pub tun_available: bool,
+    pub zapret: String,
     pub installing: bool,
 }
 

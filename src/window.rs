@@ -40,6 +40,7 @@ pub enum UserEvent {
     ToggleVpnMode,
     SetMode(bool),
     InstallUpdate,
+    Zapret(bool),
     SetDropOverlay(bool),
 }
 
@@ -96,6 +97,9 @@ pub fn run_app(
                 }
                 "apply_visuals" => {
                     let _ = ipc_proxy.send_event(UserEvent::ApplyThemeAndGlass);
+                }
+                "zapret_on" | "zapret_off" => {
+                    let _ = ipc_proxy.send_event(UserEvent::Zapret(body == "zapret_on"));
                 }
                 "install_update" => {
                     let _ = ipc_proxy.send_event(UserEvent::InstallUpdate);
@@ -312,6 +316,16 @@ pub fn run_app(
                         let _ = eng.connect_fastest().await;
                     });
                 }
+                UserEvent::Zapret(on) => {
+                    if on {
+                        crate::zapret::start(engine.clone(), &runtime);
+                    } else {
+                        crate::zapret::stop();
+                    }
+                }
+                UserEvent::ToggleVpnMode | UserEvent::SetMode(_) if crate::zapret::busy() => {
+                    engine.push_toast("Сначала выключите Zapret", true);
+                }
                 UserEvent::ToggleVpnMode | UserEvent::SetMode(_) => {
                     let cfg = config.read().unwrap_or_else(|e| e.into_inner()).clone();
                     let tun = match user_ev {
@@ -332,6 +346,9 @@ pub fn run_app(
                             Err(e) => engine.push_toast(e.to_string(), true),
                         }
                     }
+                }
+                UserEvent::InstallUpdate if crate::zapret::busy() => {
+                    engine.push_toast("Перед обновлением выключите Zapret", true);
                 }
                 UserEvent::InstallUpdate => {
                     let eng = engine.clone();

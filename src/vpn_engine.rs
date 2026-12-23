@@ -391,6 +391,7 @@ impl VpnEngine {
                 path: core_exe.to_string_lossy().into_owned(),
                 is_admin,
                 tun_available: installed && is_admin,
+                zapret: crate::zapret::status().into(),
                 installing: guard.core_installing,
             },
             rules: RulesStatus {
@@ -1477,6 +1478,9 @@ impl VpnEngine {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if crate::zapret::blocked(&cfg.vpn_mode, catalog.is_some()) {
+            return Err("Перед включением TUN или публичного сервера выключите Zapret".into());
+        }
         if cfg.vpn_mode == "tun" && !is_running_as_admin() {
             let msg = if cfg.language == "ru" {
                 "Для режима TUN требуются права администратора. Выберите «Включить TUN» или используйте Системный прокси."
@@ -1804,6 +1808,7 @@ impl VpnEngine {
     }
 
     pub fn shutdown(&self) {
+        crate::zapret::stop();
         self.stop_flag.store(true, Ordering::Relaxed);
         self.disconnect();
     }

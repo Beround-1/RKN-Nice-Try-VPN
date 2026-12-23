@@ -26,6 +26,10 @@ pub fn now() -> u64 {
 
 // The non-inheritable handle is retained until process exit, including an abnormal exit.
 pub fn track(child: &Child) {
+    if !track_checked(child) { tracing::warn!("Core is not in the cleanup job"); }
+}
+
+pub fn track_checked(child: &Child) -> bool {
     static JOB: OnceLock<usize> = OnceLock::new();
     let job = *JOB.get_or_init(|| unsafe {
         let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -46,9 +50,7 @@ pub fn track(child: &Child) {
         }
         h as usize
     });
-    if job == 0 || unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle()) } == 0 {
-        tracing::warn!("Core is not in the cleanup job")
-    }
+    job != 0 && unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle()) } != 0
 }
 pub fn start_watcher() {
     if let Ok(exe) = std::env::current_exe() {

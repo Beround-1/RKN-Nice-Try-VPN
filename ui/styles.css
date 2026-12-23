@@ -352,6 +352,8 @@ body.is-maximized .resize-edge, body.is-maximized .resize-corner { display: none
 .network-copy span { font-size:11.5px; color:var(--text-secondary); }
 .network-buttons { display:flex; flex-wrap:wrap; gap:7px; }
 .network-buttons button { font-size:12px; min-height:32px; }
+#btnZapret[aria-pressed="true"] { color:var(--accent); border-color:var(--accent); }
+#btnZapret:disabled {opacity:.55;cursor:not-allowed}
 #btnModeSwitch { color:var(--accent); border-color:color-mix(in srgb,var(--accent) 40%,transparent); }
 @media (max-width:1050px) { .header-speed-badge {display:none!important;} .network-copy span {max-width:330px;} }
 .tunnel-hero-grid { display: grid; grid-template-columns: 340px 1fr; gap: 16px; align-items: stretch; }
